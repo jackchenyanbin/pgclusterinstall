@@ -198,6 +198,7 @@
                        @input="clearMiss(offlineField.key)">
                 <button class="mini" @click="openPicker(wizard.params, offlineField.key)">选择文件</button>
               </span>
+              <small v-if="offlineMissing" class="warn-text">该离线包文件已被删除（台账记录仍在），请重新选择或到「离线包制作」重新生成。</small>
               <small v-if="offlineField.hint" class="hint">{{ offlineField.hint }}</small>
             </label>
           </div>
@@ -540,16 +541,17 @@
         <h2>已制作的离线包</h2>
         <div class="table-wrap">
         <table class="grid">
-          <thead><tr><th>文件名</th><th>所属应用</th><th>版本</th><th>大小</th><th>制作人</th><th>制作时间</th><th>路径</th><th>状态</th></tr></thead>
+          <thead><tr><th>文件名</th><th>所属应用</th><th>版本</th><th>大小</th><th>SHA-256</th><th>制作人</th><th>制作时间</th><th>路径</th><th>状态</th></tr></thead>
           <tbody><tr v-for="b in bundles" :key="b.id">
             <td>{{ b.name }}</td>
             <td><span class="comp-badge sm">{{ compName(b.component) }}</span></td>
             <td>{{ b.version || '-' }}</td>
             <td>{{ b.size_mb }} MB</td>
+            <td class="mono" :title="b.sha256 || '未封存（首次校验时补封）'">{{ b.sha256 ? b.sha256.slice(0, 12) + '…' : '—' }}</td>
             <td>{{ b.created_by }}</td>
             <td>{{ b.created_at }}</td>
             <td class="mono">{{ b.path }}</td>
-            <td><span :class="['status-badge', b.exists ? 'success' : 'failed']">{{ b.exists ? '正常' : '文件缺失' }}</span></td>
+            <td><span :class="['status-badge', b.exists && b.record_ok !== false ? 'success' : 'failed']">{{ !b.exists ? '文件缺失' : (b.record_ok === false ? '记录异常' : '正常') }}</span></td>
           </tr></tbody>
         </table>
         </div>
@@ -588,7 +590,7 @@
     </div>
   </main>
 </div>
-<script src="/deploy/static/app.js?v=3.14.2"></script>
+<script src="/deploy/static/app.js?v=3.14.4"></script>
 <!-- 页签共享内核与备份灾备平台同源同份（合并模式 Flask /static 提供） -->
 <script src="/static/js/tabs-core.js?v=2026121401"></script>
 <script src="/deploy/static/tabs.js?v=3.14.0"></script>

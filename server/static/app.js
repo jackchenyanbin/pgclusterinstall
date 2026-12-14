@@ -205,9 +205,11 @@ const app = createApp({
           p._miss[f.key] = true; errs.push(`${f.short || f.label}长度不能少于 ${f.min_len} 位`);
         }
       });
+      // 台账记录仍在但文件已被误删：参数步即拦，不等提交才报服务端 400
+      if (offlineMissing.value) errs.push("离线包文件已缺失（台账记录仍在），请重新选择或重新制作");
       return errs.join("；");
     }
-    function gotoStep(n) {
+    async function gotoStep(n) {
       // 步骤栏点击跳转：回退自由；前进逐级校验，不满足则落在对应步骤并红框提示
       if (n === wizard.step) return;
       wizard.error = "";
@@ -220,6 +222,19 @@ const app = createApp({
           if (!conf.files.length) loadConfPreview();
         }
         if (n >= 4) {
+          // 前进前重拉台账复核 exists：页面停留期间文件被误删也能即时拦住
+          await loadWizardBundles();
+          // 完整性复核：重算哈希比对台账封存，被替换的包拦在参数步；
+          // 已缺失的文件跳过（validateParams 给「缺失」文案，避免两套报错混淆）
+          const of = offlineField.value;
+          const curPath = of ? wizard.params[of.key] : "";
+          const ledRow = wizardBundles.value.find(b => b.path === curPath);
+          if (wizard.offline && of && curPath && (!ledRow || ledRow.exists !== false)) {
+            try {
+              const v = await api("/api/bundles/verify", "POST", { path: curPath });
+              if (!v.ok) { wizard.error = v.reason; wizard.step = 3; return; }
+            } catch (e) { wizard.error = e.message; wizard.step = 3; return; }
+          }
           const err = validateParams();
           if (err) { wizard.error = err; wizard.step = 3; return; }
         }
@@ -431,19 +446,31 @@ const app = createApp({
     // 只列当前组件且文件存在的包，防跨组件误选（兼防切换组件后旧响应闪显）；
     // 归属不明的历史包（component 空）不进任何组件下拉，仍可用「选择文件」挑中
     const pickBundles = computed(() => wizardBundles.value.filter(
-      b => b.component === wizard.component && b.exists !== false));
+      b => b.component === wizard.component && b.exists !== false && b.record_ok !== false));
     // 下拉回显：当前路径命中台账包则选中该项；手填/文件选择的路径停在占位项
     const bundlePickValue = computed(() => {
       const f = offlineField.value;
       const cur = f ? wizard.params[f.key] : "";
       return pickBundles.value.some(b => b.path === cur) ? cur : "";
     });
-    function pickBundle(path) {
+    async function pickBundle(path) {
       const f = offlineField.value;
       if (!f || !path) return;
+      // 选中即校验：重算哈希比对台账加密封存，被替换/修改的包拒绝写入
+      try {
+        const v = await api("/api/bundles/verify", "POST", { path });
+        if (!v.ok) { wizard.error = v.reason; return; }
+      } catch (e) { wizard.error = e.message; return; }
       wizard.params[f.key] = path;
       clearMiss(f.key);
     }
+    // 缺失早期警告：当前路径命中台账但文件已删（exists=false）；
+    // 非台账的手填路径客户端无法 stat，仍由提交时服务端校验兜底
+    const offlineMissing = computed(() => {
+      const f = offlineField.value;
+      const cur = f ? wizard.params[f.key] : "";
+      return !!cur && wizardBundles.value.some(b => b.path === cur && b.exists === false);
+    });
 
     // ---------------- 文件选择器（控制端本地目录浏览） ----------------
     const picker = reactive({
@@ -520,7 +547,7 @@ const app = createApp({
       tdComponent, tdHosts, teardownManual, quickTeardown, redeploy,
       bundles, bundlePage, bundleTotal, bundleComponent, bundleForm, bundleHelper, bundleSpecs, bundleFields,
       bundleError, submitBundle, loadBundles, bundleDir, loadBundleDir, saveBundleDir, pickBundles,
-      bundlePickValue, pickBundle,
+      bundlePickValue, pickBundle, offlineMissing,
       picker, loadFs, openPicker, pickFile,
     };
   },

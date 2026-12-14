@@ -226,6 +226,10 @@ def _check_deploy_params(component, mode, params):
     if params.get("offline_bundle"):
         if not os.path.exists(params["offline_bundle"]):
             raise HTTPException(400, f"离线包不存在: {params['offline_bundle']}")
+        # 完整性复核：重算哈希比对台账封存，被替换/修改的包不允许发起部署
+        v = api_bundle_verify({"path": params["offline_bundle"]})
+        if not v["ok"]:
+            raise HTTPException(400, v["reason"])
     else:
         ok, msg = spec["validate_package"](config)
         if not ok:
@@ -496,8 +500,39 @@ def api_bundles(page: int = 1, page_size: int = 20, component: str = ""):
     for r in rows:
         r["size_mb"] = round((r.get("size_bytes") or 0) / 1048576, 1)
         r["exists"] = os.path.exists(r["path"])
+        # 解封台账哈希供展示/过滤；解密失败 = 封存记录被篡改，下拉剔除
+        try:
+            r["sha256"] = store.open_bundle_hash(r) if r.get("sha256_enc") else ""
+            r["record_ok"] = True
+        except Exception:
+            r["sha256"], r["record_ok"] = "", False
     return {"bundles": rows, "total": total, "page": page, "page_size": page_size,
             "bundle_dir": _bundle_dir()}
+
+
+@deploy_app.post("/api/bundles/verify")
+def api_bundle_verify(body: dict):
+    """选择/提交时完整性校验：重算文件 SHA-256 比对台账加密封存。
+
+    历史未封存行首次校验时惰性补封；非台账路径不拦（提交时仍存在性校验兜底）。
+    """
+    path = os.path.abspath((body.get("path") or "").strip())
+    row = store.bundle_by_path(path)
+    if not row:
+        return {"ok": True, "sha256": "", "sealed": False}
+    if not os.path.exists(path):
+        return {"ok": False, "reason": f"离线包不存在: {path}"}
+    if not row.get("sha256_enc"):
+        store.seal_bundle(row["id"], store.file_sha256(path))
+        row = store.bundle_by_path(path)
+    try:
+        expect = store.open_bundle_hash(row)
+    except Exception:
+        return {"ok": False, "reason": "台账记录封存校验失败（加密记录可能被篡改）"}
+    digest = store.file_sha256(path)
+    if digest != expect:
+        return {"ok": False, "reason": "离线包哈希不符（文件可能被替换或修改）", "sha256": digest}
+    return {"ok": True, "sha256": digest, "sealed": True}
 
 
 @deploy_app.get("/api/fs")

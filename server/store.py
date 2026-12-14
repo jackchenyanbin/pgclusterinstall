@@ -7,8 +7,10 @@
 密钥保存在 data/secret.key（首次启动生成）；历史列表对外只展示脱敏参数，
 一键重部署在服务端解密后执行，密码不回传前端。
 """
+import hashlib
 import json
 import os
+import secrets
 import sqlite3
 import threading
 from datetime import datetime
@@ -142,15 +144,15 @@ def _conn():
         autocommit=False))
 
 
-def _has_component_col(c):
+def _has_col(c, table, col):
     if BACKEND == "sqlite":
-        return "component" in [r[1] for r in c.execute("PRAGMA table_info(tasks)")]
+        return col in [r[1] for r in c.execute(f"PRAGMA table_info({table})")]
     if BACKEND == "postgresql":
         return bool(c.scalar("SELECT 1 FROM information_schema.columns "
-                             "WHERE table_name='tasks' AND column_name='component'"))
+                             "WHERE table_name=? AND column_name=?", (table, col)))
     return bool(c.scalar("SELECT 1 FROM information_schema.columns "
-                         "WHERE table_schema=DATABASE() AND table_name='tasks' "
-                         "AND column_name='component'"))
+                         "WHERE table_schema=DATABASE() AND table_name=? "
+                         "AND column_name=?", (table, col)))
 
 
 def init_db():
@@ -176,7 +178,7 @@ def init_db():
                 seq BIGINT AUTO_INCREMENT UNIQUE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""")
         # 多组件扩展：旧库平滑补 component 列（历史任务默认 pg）；
         # MySQL 的 TEXT 列不允许字面量 DEFAULT，改用 VARCHAR
-        if not _has_component_col(c):
+        if not _has_col(c, "tasks", "component"):
             col = "VARCHAR(32)" if BACKEND == "mysql" else "TEXT"
             c.execute(f"ALTER TABLE tasks ADD COLUMN component {col} DEFAULT 'pg'")
         # 服务重启时把中断的 running 任务标记为失败
@@ -204,6 +206,12 @@ def init_db():
                 created_by VARCHAR(64), created_at VARCHAR(32),
                 seq BIGINT AUTO_INCREMENT UNIQUE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""")
             c.execute("CREATE TABLE IF NOT EXISTS settings(k VARCHAR(64) PRIMARY KEY, v TEXT)")
+        # 完整性封存：sha256_enc = Fernet(盐|摘要)，盐每行随机；旧库平滑补列
+        # （MySQL 的 TEXT 不允许字面量 DEFAULT，短列用 VARCHAR）
+        for col, typ in (("salt", "VARCHAR(32)" if BACKEND == "mysql" else "TEXT"),
+                         ("sha256_enc", "VARCHAR(255)" if BACKEND == "mysql" else "TEXT")):
+            if not _has_col(c, "bundles", col):
+                c.execute(f"ALTER TABLE bundles ADD COLUMN {col} {typ} DEFAULT ''")
 
 
 def _mask(params):
@@ -286,15 +294,59 @@ def get_params(task_id):
 # ============================================================
 def add_bundle(bid, task_id, component, version, name, path, size_bytes,
                created_by, created_at=""):
-    """登记离线包台账（按 id 幂等；同路径旧记录被新制包覆盖，一文件一行）。"""
+    """登记离线包台账（按 id 幂等；同路径旧记录被新制包覆盖，一文件一行）。
+
+    登记即流式计算 SHA-256 并以随机盐 + Fernet 加密封存（密钥同 secret.key），
+    供选择/部署时复核文件是否被替换；封存记录本身被篡改则解密失败。
+    """
+    salt, enc = "", ""
+    if os.path.exists(path):
+        salt, enc = _seal_hash(file_sha256(path))
     with _LOCK, _conn() as c:
         if c.one("SELECT id FROM bundles WHERE id=?", (bid,)):
             return
         c.execute("DELETE FROM bundles WHERE path=?", (path,))
         c.execute("INSERT INTO bundles(id,task_id,component,version,name,path,"
-                  "size_bytes,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                  "size_bytes,created_by,created_at,salt,sha256_enc) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                   (bid, task_id, component, version, name, path, int(size_bytes),
-                   created_by, created_at or datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+                   created_by, created_at or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                   salt, enc))
+
+
+def file_sha256(path):
+    """流式 SHA-256（1MB  chunks），避免大包一次性读入内存。"""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _seal_hash(digest):
+    salt = secrets.token_hex(16)
+    enc = _fernet().encrypt((salt + "|" + digest).encode()).decode()
+    return salt, enc
+
+
+def open_bundle_hash(row):
+    """解密台账封存并核盐：返回 sha256；封存被篡改/盐不符抛异常。"""
+    raw = _fernet().decrypt((row.get("sha256_enc") or "").encode()).decode()
+    salt, digest = raw.split("|", 1)
+    if salt != (row.get("salt") or ""):
+        raise ValueError("台账封存盐值不符")
+    return digest
+
+
+def seal_bundle(bid, digest):
+    """历史未封存行惰性补封（首次校验时调用）。"""
+    salt, enc = _seal_hash(digest)
+    with _LOCK, _conn() as c:
+        c.execute("UPDATE bundles SET salt=?, sha256_enc=? WHERE id=?", (salt, enc, bid))
+
+
+def bundle_by_path(path):
+    with _conn() as c:
+        return c.one("SELECT * FROM bundles WHERE path=?", (path,))
 
 
 def list_bundles(page=1, page_size=20, component=None):
