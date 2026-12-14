@@ -56,6 +56,20 @@ def _download(urls, dest, ctx):
     return False
 
 
+def pg_source_urls(ver):
+    """PG 源码包多源地址（在线部署与离线包制作共用）。"""
+    return [
+        f"https://mirrors.tuna.tsinghua.edu.cn/postgresql/source/v{ver}/postgresql-{ver}.tar.gz",
+        f"https://mirrors.huaweicloud.com/postgresql/source/v{ver}/postgresql-{ver}.tar.gz",
+        f"https://ftp.postgresql.org/pub/source/v{ver}/postgresql-{ver}.tar.gz",
+    ]
+
+
+def fetch_pg_source(ver, dest, ctx):
+    """下载 PG 源码包到控制端 dest，任一源成功即 True。"""
+    return _download(pg_source_urls(ver), dest, ctx)
+
+
 def _run_local(cmd, ctx, timeout=1800):
     """控制端本地命令（pip download 等），输出转事件流。"""
     _ctx.check_cancel()
@@ -177,12 +191,7 @@ def make_bundle(params, ctx):
             ctx.log(f"使用本地 PG 源码包: {pg_local}")
         else:
             pg_path = os.path.join(work, f"postgresql-{pg_ver}.tar.gz")
-            urls = [
-                f"https://mirrors.tuna.tsinghua.edu.cn/postgresql/source/v{pg_ver}/postgresql-{pg_ver}.tar.gz",
-                f"https://mirrors.huaweicloud.com/postgresql/source/v{pg_ver}/postgresql-{pg_ver}.tar.gz",
-                f"https://ftp.postgresql.org/pub/source/v{pg_ver}/postgresql-{pg_ver}.tar.gz",
-            ]
-            if not _download(urls, pg_path, ctx):
+            if not fetch_pg_source(pg_ver, pg_path, ctx):
                 return False, "PG 源码包下载失败（所有源不可达），可改用本地包"
         pg_ver = pg_impl.extract_pg_version_from_package(pg_path)
 

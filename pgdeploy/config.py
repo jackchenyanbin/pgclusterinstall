@@ -23,7 +23,7 @@ def build_config(mode, params):
     params 关键字段：
       hosts: [{ip, ssh_port, ssh_user, ssh_pass, node_name?}]
       pg_version/pg_port/pg_pass/replicator_user/replicator_pass
-      pg_package: PG 源码包路径（在线模式必填；离线模式由引擎从离线包注入）
+      pg_package: PG 源码包路径（在线模式可选：留空由引擎在线下载；离线模式由引擎从离线包注入）
       offline_bundle: 离线包路径（离线模式必填）
     """
     if mode not in MODES:
@@ -155,10 +155,17 @@ def validate_overrides(mode, overrides):
 
 
 def validate_package(config):
-    """部署前校验安装包（离线模式由引擎注入后再校验）。"""
+    """部署前校验安装包（离线模式由引擎注入后再校验）。
+
+    在线模式留空放行：引擎执行时自动多源下载（缓存复用）；填写则必须存在。
+    """
     pkg = config.get("PG_INSTALL_PACKAGE", "")
-    if not pkg or not os.path.exists(pkg):
-        return False, f"PG 源码包不存在: {pkg or '(未填写)'}"
+    if not pkg:
+        if config.get("_OFFLINE"):
+            return False, "PG 源码包不存在: (未填写)"
+        return True, ""
+    if not os.path.exists(pkg):
+        return False, f"PG 源码包不存在: {pkg}"
     return True, ""
 
 

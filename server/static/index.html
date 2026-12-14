@@ -154,8 +154,10 @@
         <button v-if="canAddHost" class="mini" @click="addHost">{{ addLabel }}</button>
         <p v-if="wizard.error" class="err-text">{{ wizard.error }}</p>
         <div class="btn-row">
-          <button @click="wizard.step=1">上一步</button>
-          <button class="primary" @click="gotoStep(3)">下一步</button>
+          <button :disabled="connChecking" @click="wizard.step=1">上一步</button>
+          <button class="primary" :disabled="connChecking" @click="gotoStep(3)">
+            {{ connChecking ? '校验连通性…' : '下一步' }}
+          </button>
         </div>
       </div>
 
@@ -213,6 +215,9 @@
                        :class="{invalid: wizard.params._miss && wizard.params._miss[f.key]}"
                        @input="clearMiss(f.key)">
                 <button class="mini" @click="openPicker(wizard.params, f.key)">选择文件</button>
+                <button class="mini" :disabled="uploading" @click="chooseUpload(f.key)">
+                  {{ uploading ? '上传中…' : '上传安装包' }}
+                </button>
               </span>
               <input v-else v-model.trim="wizard.params[f.key]" :placeholder="f.placeholder||''"
                      :class="{invalid: wizard.params._miss && wizard.params._miss[f.key]}"
@@ -221,6 +226,7 @@
             </label>
           </div>
         </template>
+        <input type="file" ref="uploadInput" style="display:none" @change="onUploadFile">
         <h2>配置文件预览 <small>可直接编辑，部署时按编辑内容生效；不改则用默认值</small></h2>
         <div v-if="conf.loading" class="hint">正在生成配置预览…</div>
         <p v-if="conf.error" class="err-text">{{ conf.error }} <button class="mini" @click="loadConfPreview">重试</button></p>
@@ -278,7 +284,7 @@
         <div class="btn-row">
           <button @click="wizard.step=3">上一步</button>
           <button class="primary big" :disabled="submitting" @click="submitDeploy">
-            {{ submitting ? '提交中…' : '开始部署' }}
+            {{ submitting ? (connChecking ? '校验连通性…' : '提交中…') : '开始部署' }}
           </button>
         </div>
         <p v-if="wizard.error" class="err-text">{{ wizard.error }}</p>
@@ -322,6 +328,9 @@
       </div>
       <div id="status-result">
       <div v-if="statusLoading" class="card empty">正在逐机 SSH 查询集群状态…（机器不可达时需等待连接超时）</div>
+      <div v-if="statusError" class="card err-text">{{ statusError }}
+        <button class="mini" @click="loadStatus">重试</button>
+      </div>
       <div v-if="statusData" class="toolbar status-bar">
         <b>{{ statusTitle || '已选任务' }}</b>
         <button class="mini" :disabled="statusLoading" @click="loadStatus">刷新状态</button>
@@ -590,7 +599,7 @@
     </div>
   </main>
 </div>
-<script src="/deploy/static/app.js?v=3.14.4"></script>
+<script src="/deploy/static/app.js?v=3.14.6"></script>
 <!-- 页签共享内核与备份灾备平台同源同份（合并模式 Flask /static 提供） -->
 <script src="/static/js/tabs-core.js?v=2026121401"></script>
 <script src="/deploy/static/tabs.js?v=3.14.0"></script>

@@ -192,6 +192,30 @@ def api_test_connection(body: dict):
     return {"ok": ok, "message": msg}
 
 
+@deploy_app.post("/api/upload-package")
+async def api_upload_package(request: Request, name: str = ""):
+    """浏览器上传安装包（原始文件流，文件名走 query）→ 控制端 data/packages/。
+
+    返回落盘路径供表单回填；与在线自动下载的缓存同目录，免 multipart 依赖。
+    """
+    fname = os.path.basename((name or "").replace("\\", "/")).strip()
+    if not fname or fname in (".", ".."):
+        raise HTTPException(400, "缺少文件名")
+    pkg_dir = os.path.join(DATA_ROOT, "packages")
+    os.makedirs(pkg_dir, exist_ok=True)
+    dest = os.path.join(pkg_dir, fname)
+    size = 0
+    with open(dest, "wb") as f:
+        async for chunk in request.stream():
+            f.write(chunk)
+            size += len(chunk)
+    if not size:
+        os.remove(dest)
+        raise HTTPException(400, "上传文件为空")
+    return {"path": os.path.abspath(dest), "name": fname,
+            "size_mb": round(size / (1 << 20), 1)}
+
+
 def _get_spec(component):
     spec = registry.get(component)
     if not spec:

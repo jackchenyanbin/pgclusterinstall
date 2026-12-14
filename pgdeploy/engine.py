@@ -55,6 +55,33 @@ def _reset():
     context.set_current(None)
 
 
+def _ensure_pg_package(config, ctx):
+    """在线模式包路径留空：多源自动下载（同版本缓存复用）；填写则校验存在。
+
+    下载/上传的包统一落 data/packages/，与浏览器上传入口同目录。
+    """
+    pkg = config.get("PG_INSTALL_PACKAGE") or ""
+    if pkg:
+        if not os.path.exists(pkg):
+            raise RuntimeError(f"PG 源码包不存在: {pkg}")
+        return
+    from . import bundle
+    ver = config.get("PG_VERSION") or "16.16"
+    cache_dir = os.path.join(os.environ.get("PG_DEPLOY_DATA_DIR", "data"), "packages")
+    os.makedirs(cache_dir, exist_ok=True)
+    dest = os.path.join(cache_dir, f"postgresql-{ver}.tar.gz")
+    if os.path.exists(dest) and os.path.getsize(dest) > 0:
+        ctx.log(f"复用已缓存的 PG 源码包: {dest}")
+    else:
+        ctx.log(f"未填写 PG 源码包，在线自动下载（版本 {ver}，多源依次尝试）…")
+        tmp = dest + ".downloading"
+        if not bundle.fetch_pg_source(ver, tmp, ctx):
+            raise RuntimeError("PG 源码包下载失败（所有源不可达），请填写本地包路径或上传安装包")
+        os.replace(tmp, dest)   # 原子落盘：中断不会留下半截包被后续误当缓存复用
+    config["PG_INSTALL_PACKAGE"] = dest
+    config["PG_VERSION"] = pg_impl.extract_pg_version_from_package(dest)
+
+
 def run_deploy(mode, config, ctx):
     """执行一次部署任务（在任务线程内调用）。结果经 ctx 事件发出。"""
     ctx.set_stage_weights(STAGE_WEIGHTS[mode])
@@ -84,6 +111,8 @@ def run_deploy(mode, config, ctx):
                     if not ok:
                         ctx.emit("done", success=False, error=msg)
                         return False
+            else:
+                _ensure_pg_package(config, ctx)
             ok = ORCHESTRATORS[mode](config)
             if ok and not ctx.cancelled:
                 # 日志清理三模式统一安装（保留 30 天 / 上限 5GB）；失败仅告警不影响部署结果
@@ -134,6 +163,12 @@ def run_deploy_multi_single(config, ctx):
             if off:
                 ctx.emit("stage", key="offline", label="离线环境准备", percent=0)
                 bundle = offline.extract_bundle(config["_OFFLINE_BUNDLE"])
+            else:
+                # 同参数逐机部署：下载一次，各机共用同一本地包
+                _ensure_pg_package(configs[0], ctx)
+                for c in configs[1:]:
+                    c["PG_INSTALL_PACKAGE"] = configs[0]["PG_INSTALL_PACKAGE"]
+                    c["PG_VERSION"] = configs[0]["PG_VERSION"]
             for i, cfg_i in enumerate(configs, 1):
                 context.check_cancel()
                 h = cfg_i["MASTER_IP"]

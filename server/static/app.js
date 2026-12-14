@@ -146,15 +146,35 @@ const app = createApp({
     const summaryFields = computed(() => visibleFields.value.filter(f => f.summary));
     const clearMiss = (key) => { wizard.params._miss && (wizard.params._miss[key] = false); };
 
-    async function testConn(h) {
-      if (!h.ip) return;
+    function testConn(h) {
+      if (!h.ip) return Promise.resolve();
+      if (h._testPromise) return h._testPromise;   // 复用进行中的测试，避免并发重复握手
       h._testing = true; h._test = null;
-      try {
-        const r = await api("/api/test-connection", "POST",
-          { ip: h.ip, ssh_user: h.ssh_user, ssh_pass: h.ssh_pass, ssh_port: h.ssh_port });
-        h._test = { ok: r.ok, msg: r.ok ? "✓ " + r.message : "✗ " + r.message };
-      } catch (e) { h._test = { ok: false, msg: "✗ " + e.message }; }
-      h._testing = false;
+      h._testPromise = api("/api/test-connection", "POST",
+        { ip: h.ip, ssh_user: h.ssh_user, ssh_pass: h.ssh_pass, ssh_port: h.ssh_port })
+        .then(r => { h._test = { ok: r.ok, msg: r.ok ? "✓ " + r.message : "✗ " + r.message }; })
+        .catch(e => { h._test = { ok: false, msg: "✗ " + e.message }; })
+        .finally(() => { h._testing = false; h._testPromise = null; });
+      return h._testPromise;
+    }
+    // 凭据/地址变更后清除该行旧测试结论，避免旧 ✓ 误导（与 dbTestResult 同语义）
+    watch(() => wizard.hosts.map(h => [h.ip, h.ssh_port, h.ssh_user, h.ssh_pass].join("|")),
+      (nv, ov) => {
+        wizard.hosts.forEach((h, i) => { if (!ov || nv[i] !== ov[i]) h._test = null; });
+      });
+
+    // 全部目标机并行连通性预检：总耗时≈最慢一台；逐行结果复用 testConn 的 _test 徽标
+    const connChecking = ref(false);
+    async function checkHostsConn() {
+      connChecking.value = true;
+      await Promise.all(wizard.hosts.map(h => testConn(h)));
+      connChecking.value = false;
+      const errs = [];
+      wizard.hosts.forEach((h, i) => {
+        if (!h._test || !h._test.ok)
+          errs.push(`${hostRole(i)} ${h.ip}：${(h._test && h._test.msg) || "未测试"}`);
+      });
+      return errs.join("；");
     }
 
     // 外接数据库连接测试（表单字段声明 test_db 时显示按钮）
@@ -211,7 +231,7 @@ const app = createApp({
     }
     async function gotoStep(n) {
       // 步骤栏点击跳转：回退自由；前进逐级校验，不满足则落在对应步骤并红框提示
-      if (n === wizard.step) return;
+      if (n === wizard.step || connChecking.value) return;
       wizard.error = "";
       // 进入参数步刷新向导下拉源：与台账表分页解耦
       if (n === 3) loadWizardBundles();
@@ -219,6 +239,11 @@ const app = createApp({
         if (n >= 3) {
           const err = validHosts(wizard.hosts, hostRole);
           if (err) { wizard.error = err; wizard.step = 2; return; }
+          // 离开机器步前并行预检连通性：不通的行留在本步逐行 ✗ 提示
+          if (wizard.step === 2) {
+            const cerr = await checkHostsConn();
+            if (cerr) { wizard.error = cerr; wizard.step = 2; return; }
+          }
           if (!conf.files.length) loadConfPreview();
         }
         if (n >= 4) {
@@ -248,6 +273,13 @@ const app = createApp({
 
     async function submitDeploy() {
       wizard.error = "";
+      submitting.value = true;
+      // 提交前复核连通性：参数/确认步停留期间机器或凭据可能已变化，
+      // 不通则落回机器步逐行提示，不产生必失败的任务记录
+      const cerr = await checkHostsConn();
+      if (cerr) {
+        wizard.error = cerr; wizard.step = 2; submitting.value = false; return;
+      }
       const params = { ...wizard.params, hosts: cleanHosts(wizard.hosts) };
       delete params._miss;
       const offKey = offlineField.value && offlineField.value.key;
@@ -255,7 +287,6 @@ const app = createApp({
       const ov = {};
       conf.files.forEach(f => { if (isConfEdited(f)) ov[f.key] = f.content; });
       if (Object.keys(ov).length) params.conf_overrides = ov;
-      submitting.value = true;
       try {
         const r = await api("/api/deploy", "POST",
           { component: wizard.component, mode: wizard.mode, params });
@@ -331,12 +362,19 @@ const app = createApp({
     const statusTitle = ref("");
     const statusData = ref(null);
     const statusLoading = ref(false);
+    const statusError = ref("");
     const isPgStatus = computed(() => statusData.value &&
       (!statusData.value.component || statusData.value.component === "pg"));
     async function loadStatus() {
-      statusLoading.value = true; statusData.value = null;
+      statusLoading.value = true; statusData.value = null; statusError.value = "";
       try { statusData.value = await api("/api/status", "POST", { task_id: statusTaskId.value }); }
-      catch (e) { alert(e.message); }
+      catch (e) {
+        // 404 多为旧列表/旧页签残留 id（服务重启或数据目录切换）：刷新列表并结果区内联提示
+        if (/任务不存在/.test(e.message)) {
+          loadDeployTasks(1); loadHistory(1);
+          statusError.value = "任务不存在：任务列表已刷新（旧列表中的任务可能来自重启前的服务或不同数据目录），请重新选择任务后查询";
+        } else statusError.value = e.message;
+      }
       statusLoading.value = false;
     }
     function quickStatus(id, title) {
@@ -364,12 +402,20 @@ const app = createApp({
     async function quickTeardown(id) {
       if (!confirm("确认卸载该任务涉及的全部机器？数据目录将被删除！")) return;
       try { const r = await api("/api/teardown", "POST", { task_id: id }); openTask(r.task_id); }
-      catch (e) { alert(e.message); }
+      catch (e) { alert(taskGoneMsg(e)); }
     }
     async function redeploy(id) {
       if (!confirm("使用原参数重新发起部署？")) return;
       try { const r = await api(`/api/tasks/${id}/redeploy`, "POST"); openTask(r.task_id); }
-      catch (e) { alert(e.message); }
+      catch (e) { alert(taskGoneMsg(e)); }
+    }
+    // 任务 id 失效（旧列表/旧页签残留）：刷新列表并给出可理解的提示，而非裸 404 文案
+    function taskGoneMsg(e) {
+      if (/任务不存在/.test(e.message)) {
+        loadDeployTasks(1); loadHistory(1);
+        return "任务不存在：任务列表已刷新（该任务可能来自重启前的服务或不同数据目录），请重新选择";
+      }
+      return e.message;
     }
 
     // ---------------- 离线包（组件下拉 + schema 驱动表单） ----------------
@@ -499,6 +545,32 @@ const app = createApp({
       picker.show = false;
     }
 
+    // ---------------- 安装包上传（浏览器本地文件 → 控制端 data/packages/） ----------------
+    const uploading = ref(false);
+    const uploadInput = ref(null);
+    let uploadKey = "";
+    function chooseUpload(key) {
+      uploadKey = key;
+      if (uploadInput.value) uploadInput.value.click();
+    }
+    async function onUploadFile(ev) {
+      const file = ev.target.files[0];
+      ev.target.value = "";   // 允许重复选同一文件
+      if (!file || !uploadKey) return;
+      uploading.value = true; wizard.error = "";
+      try {
+        // 原始文件流上传（免 multipart），文件名走 query
+        const r = await fetch("/deploy/api/upload-package?name=" + encodeURIComponent(file.name),
+          { method: "POST", body: file });
+        if (r.status === 401) { location.href = "/login?next=/deploy/"; throw new Error("未登录"); }
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(data.detail || `上传失败 (${r.status})`);
+        wizard.params[uploadKey] = data.path;
+        clearMiss(uploadKey);
+      } catch (e) { wizard.error = "安装包上传失败：" + e.message; }
+      uploading.value = false;
+    }
+
     // ---------------- 初始化 ----------------
     watch(baseView, (p) => {
       if (p === "history") loadHistory(1);
@@ -537,18 +609,19 @@ const app = createApp({
       pages, meta, runningId, submitting, modeCards, compName,
       wizard, curSpec, curMode, modeHint, hostRole, modeName, newHost, addHost,
       canAddHost, addLabel, canRemove, paramFields, packageFields, packageField, offlineField,
-      summaryFields, clearMiss, testConn, gotoStep, submitDeploy,
+      summaryFields, clearMiss, testConn, gotoStep, submitDeploy, connChecking,
       dbTesting, dbTestResult, testDbConn,
       conf, loadConfPreview, isConfEdited, confEditedCount, restoreConf, refreshConf,
       statusText, hostStatusText, kindText,
       history, histPage, histTotal, loadHistory, histSize, depSize, bundleSize,
       deployTasks, depPage, depTotal, loadDeployTasks,
-      statusTaskId, statusTitle, statusData, statusLoading, isPgStatus, loadStatus, quickStatus,
+      statusTaskId, statusTitle, statusData, statusLoading, statusError, isPgStatus, loadStatus, quickStatus,
       tdComponent, tdHosts, teardownManual, quickTeardown, redeploy,
       bundles, bundlePage, bundleTotal, bundleComponent, bundleForm, bundleHelper, bundleSpecs, bundleFields,
       bundleError, submitBundle, loadBundles, bundleDir, loadBundleDir, saveBundleDir, pickBundles,
       bundlePickValue, pickBundle, offlineMissing,
       picker, loadFs, openPicker, pickFile,
+      uploading, uploadInput, chooseUpload, onUploadFile,
     };
   },
 });
