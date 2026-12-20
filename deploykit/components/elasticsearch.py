@@ -96,7 +96,7 @@ def render_es_yml(config, cluster=False, node_name=None):
     node_name = node_name or config.get("node_name") or "node1"
     lines = [
         "# 由 deploykit 生成 · Elasticsearch " + ("集群" if cluster else "单机"),
-        "# 日志保留 30 天 / 总量上限 5GB，elasticsearch-log-clean.timer 每日 03:10 清理",
+        f"# 日志{common.log_policy_text(config)}，elasticsearch-log-clean.timer 每日 03:10 清理",
         "cluster.name: dk-es",
         f"node.name: {node_name}",
         f"path.data: {config['data_dir']}",
@@ -556,7 +556,7 @@ def query_status(config):
         ["配置文件", f"{prefix}/config/elasticsearch.yml"], ["数据目录", f"{prefix}/data"],
         ["日志目录", f"{prefix}/logs"], ["堆内存", f"{config.get('heap_mb', 2048)}MB"],
         ["鉴权", "强制开启（elastic）"],
-        ["日志清理", "elasticsearch-log-clean.timer（保留 30 天 / 上限 5GB）"]]})
+        ["日志清理", f"elasticsearch-log-clean.timer（{common.log_policy_text(config)}）"]]})
     if config.get("hosts"):
         ssh = common.ssh_for(config, config["hosts"][0])
         if ssh is not None:
@@ -589,7 +589,7 @@ BUNDLE = {
     }],
     "rpms": DEPS,
     "manifest": lambda p: {"elasticsearch_version": p.get("version") or "8.15.3"},
-    "name": lambda p, el: (f"elasticsearch-offline-{p.get('version') or '8.15.3'}-el{el}-"
+    "name": lambda p, el: (f"elasticsearch-offline-{p.get('version') or '8.15.3'}-{el}-"
                            f"{datetime.now().strftime('%Y%m%d')}.tar.gz"),
 }
 

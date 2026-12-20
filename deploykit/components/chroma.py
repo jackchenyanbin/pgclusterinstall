@@ -14,7 +14,6 @@
 """
 import os
 import re
-import shlex
 import shutil
 import tarfile
 import traceback
@@ -23,13 +22,12 @@ from datetime import datetime
 from pgdeploy import context
 from pgdeploy.bundle import _pip_download
 from pgdeploy.offline import sha256_of
-
 from .. import common, runner, bundle_generic
 
 KEY = "chroma"
 RUN_USER = "chroma"
 PYPI = "https://pypi.tuna.tsinghua.edu.cn/simple"
-DEPS = "python3 python3-pip tar"
+DEPS = "python3 python3-pip python3-venv tar"
 PYVER = "3.12"
 MANYLINUX = ("manylinux2014_x86_64", "manylinux_2_17_x86_64", "manylinux_2_28_x86_64")
 # 回退通道需按目标平台取 wheel 的二进制扩展（纯 Python 依赖允许 sdist）
@@ -379,7 +377,7 @@ def make_bundle(params, ctx):
     """制作离线包：wheels 闭包（控制端 pip download）+ RPM 闭包（辅助机）。"""
     helper = params.get("helper") or {}
     if not helper.get("ip") or not helper.get("ssh_pass"):
-        return False, "未填写 RPM 辅助机（需与目标机同 OS 大版本且可安装软件）"
+        return False, "未填写辅助机（需与目标机同 OS 家族与版本且可安装软件）"
     out_dir = os.path.join(os.environ.get("PG_DEPLOY_DATA_DIR", "data"), "bundles")
     os.makedirs(out_dir, exist_ok=True)
     work = os.path.join(out_dir, f".work_{datetime.now().strftime('%Y%m%d%H%M%S')}")
@@ -395,14 +393,14 @@ def make_bundle(params, ctx):
             tf.add(wheels_dir, arcname="wheels")
         ctx.log(f"wheels 闭包: {len(os.listdir(wheels_dir))} 个文件，chromadb {ver}")
 
-        ctx.stage("rpms", "辅助机收集 RPM 依赖闭包", 0)
-        rpms_path, el = bundle_generic.collect_rpms(helper, DEPS, work, ctx)
+        ctx.stage("rpms", "辅助机收集依赖闭包", 0)
+        rpms_path, tag, family = bundle_generic.collect_rpms(helper, DEPS, work, ctx)
 
         ctx.stage("pack", "生成 manifest 并打包", 0)
         components = [wheels_tar, rpms_path]
         manifest = {
             "component": KEY, "chromadb_version": ver,
-            "os_major": f"el{el}", "files": {"wheels": "wheels.tar.gz"},
+            "os_family": family, "os_major": tag, "files": {"wheels": "wheels.tar.gz"},
             "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "sha256": {os.path.basename(p): sha256_of(p) for p in components},
         }
@@ -410,7 +408,7 @@ def make_bundle(params, ctx):
         with open(os.path.join(work, "manifest.json"), "w", encoding="utf-8") as f:
             json.dump(manifest, f, ensure_ascii=False, indent=2)
         bundle_path = os.path.join(
-            out_dir, f"chroma-offline-{ver}-el{el}-{datetime.now().strftime('%Y%m%d')}.tar.gz")
+            out_dir, f"chroma-offline-{ver}-{tag}-{datetime.now().strftime('%Y%m%d')}.tar.gz")
         with tarfile.open(bundle_path, "w:gz") as tf:
             for p in components + [os.path.join(work, "manifest.json")]:
                 tf.add(p, arcname=os.path.basename(p))

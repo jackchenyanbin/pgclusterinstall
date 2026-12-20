@@ -43,6 +43,8 @@ def _inject(config):
     pg_impl.OFFLINE = off
     ha_impl.OFFLINE = off
     ha_impl.CONF_OVERRIDES = config.get("CONF_OVERRIDES") or {}
+    ha_impl.LOG_POLICY = {"keep_days": config.get("LOG_KEEP_DAYS"),
+                          "max_mb": config.get("LOG_MAX_MB")}
     return off
 
 
@@ -52,6 +54,7 @@ def _reset():
     pg_impl.HOST_CREDS = {}
     ha_impl.HOST_CREDS = {}
     ha_impl.CONF_OVERRIDES = {}
+    ha_impl.LOG_POLICY = {}
     context.set_current(None)
 
 
@@ -115,7 +118,7 @@ def run_deploy(mode, config, ctx):
                 _ensure_pg_package(config, ctx)
             ok = ORCHESTRATORS[mode](config)
             if ok and not ctx.cancelled:
-                # 日志清理三模式统一安装（保留 30 天 / 上限 5GB）；失败仅告警不影响部署结果
+                # 日志清理三模式统一安装（保留策略随表单，缺省 7 天/1024MB）；失败仅告警不影响部署结果
                 for h in hosts:
                     cred = config.get("_HOST_CREDS", {}).get(h, {})
                     if not pg_impl.setup_log_cleanup(
@@ -123,6 +126,15 @@ def run_deploy(mode, config, ctx):
                             cred.get("pass", config["SSH_PASS"]),
                             cred.get("port", config["SSH_PORT"]), config):
                         ctx.log(f"⚠️ {h} 日志清理安装失败，请手动检查 pg-log-clean.timer", level="warn")
+                # 连接池（可选，默认关）：逐机安装，失败仅告警不影响部署结果
+                if config.get("POOL_ENABLED"):
+                    for h in hosts:
+                        cred = config.get("_HOST_CREDS", {}).get(h, {})
+                        if not pg_impl.setup_pg_pool(
+                                h, cred.get("user", config["SSH_USER"]),
+                                cred.get("pass", config["SSH_PASS"]),
+                                cred.get("port", config["SSH_PORT"]), config):
+                            ctx.log(f"⚠️ {h} 连接池安装未完成（缺包/缺二进制），请手动检查", level="warn")
         if ctx.cancelled:
             ctx.emit("done", success=False, cancelled=True)
             return False
@@ -192,6 +204,8 @@ def run_deploy_multi_single(config, ctx):
                 if ok and not ctx.cancelled:
                     if not pg_impl.setup_log_cleanup(h, user, pw, port, cfg_i):
                         ctx.log(f"⚠️ {h} 日志清理安装失败，请手动检查 pg-log-clean.timer", level="warn")
+                    if cfg_i.get("POOL_ENABLED") and not pg_impl.setup_pg_pool(h, user, pw, port, cfg_i):
+                        ctx.log(f"⚠️ {h} 连接池安装未完成（缺包/缺二进制），请手动检查", level="warn")
                 ctx.host_status(h, "ok" if ok else "failed")
                 ok_all = ok_all and bool(ok)
         if ctx.cancelled:

@@ -4,6 +4,8 @@
 - 下载源如实记录：dist.neo4j.org tarball 控制端/目标机均 403（换 UA、走 http 仍 403），
   国内无 tarball 镜像（华为云门户假 200、阿里/清华 404、Maven Central 无 dist 构件）；
   改用官方 yum.neo4j.com/stable/{major}/ 的 neo4j/cypher-shell noarch rpm（魔数真机确证）
+- RHEL 系 rpm --nodeps 安装；Ubuntu 系无 rpm 数据库，改用 rpm2cpio|cpio 解包直装
+  （noarch 包文件布局与 rpm 安装一致，unit/配置/程序目录同路径，后续流程完全复用）
 - rpm 依赖 java-17/newt，EL10 无 java-17 包：rpm --nodeps --nosignature 安装，
   Java 由清华 Adoptium JDK21 tarball 装 /opt/neo4j-jdk（不动系统 alternatives），
   systemd drop-in 与 /usr/local/bin 包装脚本注入 JAVA_HOME/NEO4J_CONF
@@ -30,7 +32,7 @@ DEFAULT_VERSION = "5.26.0"
 RPM_BASE = "https://yum.neo4j.com/stable/"
 JDK_DIR = "https://mirrors.tuna.tsinghua.edu.cn/Adoptium/21/jdk/x64/linux/"
 JDK_HOME = "/opt/neo4j-jdk"
-DEPS = "tar wget curl"
+DEPS = "tar wget curl rpm2cpio cpio"
 CONF_PATH = "/etc/neo4j/neo4j.conf"
 CONF_DIR = "/etc/neo4j"
 LOG_DIR = "/var/log/neo4j"
@@ -42,7 +44,7 @@ JDK_PATTERN = r'OpenJDK21U-jdk_x64_linux_hotspot_[^"]+\.tar\.gz'
 FORM = [
     {"key": "version", "label": "Neo4j 社区版版本", "type": "text", "default": DEFAULT_VERSION,
      "placeholder": "5.26.0", "watch": True, "summary": True,
-     "hint": "官方 yum rpm 源（dist.neo4j.org tarball 已 403，如实改用 rpm 方案）"},
+     "hint": "官方 yum rpm 源（dist.neo4j.org tarball 已 403）；Ubuntu 系 rpm2cpio 解包直装"},
     {"key": "base_path", "label": "数据根目录", "type": "text", "default": "/var/lib/neo4j",
      "placeholder": "/var/lib/neo4j", "watch": True, "summary": True,
      "hint": "rpm 程序目录固定 /usr/share/neo4j、配置 /etc/neo4j；此处为数据根目录"},
@@ -79,7 +81,7 @@ STAGE_WEIGHTS = {"deps": 10, "pkg": 30, "conf": 15, "start": 25, "verify": 20}
 
 MODES = {
     "single": {
-        "label": "单机部署", "desc": "官方 rpm + 私有 JDK21，systemd 托管（rpm 自带 unit）；多台则逐机独立部署",
+        "label": "单机部署", "desc": "官方 rpm（Ubuntu 系 rpm2cpio 解包）+ 私有 JDK21，systemd 托管；多台则逐机独立部署",
         "hosts": {"min": 1, "max": 8}, "role": "single",
         "hint": "填写 1~8 台，每台部署独立单机实例", "add_label": "+ 添加机器",
         "stage_weights": STAGE_WEIGHTS,
@@ -271,9 +273,14 @@ def _install_pkg(ssh, config):
     ok, msg = _install_jdk(ssh, jdk)
     if not ok:
         return False, msg
-    # rpm 依赖 java-17/newt（EL10 无 java-17 包）：--nodeps 安装，Java 走私有 JDK
-    ok, msg = common.run_cmds(ssh, [
-        f"rpm -ivh --nodeps --nosignature --replacepkgs {cyp} {neo}",
+    # rpm 依赖 java-17/newt（EL10 无 java-17 包）：--nodeps 安装，Java 走私有 JDK；
+    # debian 系无 rpm 数据库：rpm2cpio 解包直装（noarch 文件布局一致，unit 随包提取）
+    if common.os_family.detect(ssh)["family"] == "debian":
+        install = [f"cd / && rpm2cpio {cyp} | cpio -idm --quiet",
+                   f"cd / && rpm2cpio {neo} | cpio -idm --quiet"]
+    else:
+        install = [f"rpm -ivh --nodeps --nosignature --replacepkgs {cyp} {neo}"]
+    ok, msg = common.run_cmds(ssh, install + [
         f"mkdir -p {LOG_DIR}",
         f"chown -R {RUN_USER}:{RUN_USER} {config['prefix']} {LOG_DIR}",
     ], timeout=900)
@@ -420,7 +427,10 @@ def query_status(config):
             continue
         try:
             _, active, _ = ssh.exec_cmd("systemctl is-active neo4j", print_output=False)
-            _, ver, _ = ssh.exec_cmd("rpm -q neo4j --qf '%{VERSION}'", print_output=False)
+            if common.os_family.detect(ssh)["family"] == "debian":
+                ver = str(config.get("version") or "")
+            else:
+                _, ver, _ = ssh.exec_cmd("rpm -q neo4j --qf '%{VERSION}'", print_output=False)
             _, up, _ = ssh.exec_cmd(
                 "systemctl show neo4j -p ActiveEnterTimestamp --value", print_output=False)
         finally:
@@ -433,7 +443,7 @@ def query_status(config):
         ["程序目录（rpm）", "/usr/share/neo4j"], ["数据根目录", bp],
         ["配置目录", CONF_DIR], ["私有 JDK", JDK_HOME],
         ["运行用户", RUN_USER],
-        ["日志清理", "neo4j-log-clean.timer（保留 30 天 / 上限 5GB）"]]})
+        ["日志清理", f"neo4j-log-clean.timer（{common.log_policy_text(config)}）"]]})
     return out
 
 
@@ -442,6 +452,9 @@ def teardown(config):
     bp = config.get("prefix") or config.get("base_path") or "/var/lib/neo4j"
     extra = (
         "rpm -e --nodeps neo4j cypher-shell >/dev/null 2>&1 || true; "
+        # rpm 附带 SysV 脚本：不清则 systemd-sysv-generator 仍生成 neo4j.service
+        "rm -f /etc/init.d/neo4j /etc/rc*.d/[SK]??neo4j; "
+        "systemctl daemon-reload >/dev/null 2>&1 || true; "
         f"rm -f {WRAPPERS[0]} {WRAPPERS[1]}"
     )
     return {"units": [KEY],
@@ -469,13 +482,13 @@ BUNDLE = {
     ],
     "rpms": DEPS,
     "manifest": lambda p: {"neo4j_version": p.get("version") or DEFAULT_VERSION},
-    "name": lambda p, el: (f"neo4j-offline-{p.get('version') or DEFAULT_VERSION}-el{el}-"
+    "name": lambda p, el: (f"neo4j-offline-{p.get('version') or DEFAULT_VERSION}-{el}-"
                            f"{datetime.now().strftime('%Y%m%d')}.tar.gz"),
 }
 
 SPEC = {
     "key": KEY, "name": "Neo4j", "badge": "N4",
-    "desc": "图数据库 · 单机 · 社区版（官方 rpm + 私有 JDK21）",
+    "desc": "图数据库 · 单机 · 社区版（官方 rpm/解包 + 私有 JDK21）",
     "modes": MODES,
     "form": FORM,
     "bundle_form": BUNDLE_FORM,
@@ -492,7 +505,11 @@ SPEC = {
     "teardown": teardown,
     "log_dirs": lambda c: [LOG_DIR],
     "offline_prepare": lambda config, ctx: bundle_generic.prepare_hosts(
-        config, ctx, KEY, "command -v tar >/dev/null 2>&1 && command -v rpm >/dev/null 2>&1"),
+        config, ctx, KEY,
+        ("command -v tar >/dev/null 2>&1 && command -v rpm2cpio >/dev/null 2>&1 "
+         "&& command -v cpio >/dev/null 2>&1")
+        if common.first_host_family(config) == "debian"
+        else "command -v tar >/dev/null 2>&1 && command -v rpm >/dev/null 2>&1"),
 }
 
 

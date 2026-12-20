@@ -97,7 +97,7 @@ def render_mongod_conf(config, replica=False, auth=True):
     prefix, port = config["prefix"], config["port"]
     lines = [
         "# 由 deploykit 生成 · MongoDB " + ("副本集" if replica else "单机"),
-        "# 日志保留 30 天 / 总量上限 5GB，mongodb-log-clean.timer 每日 03:10 清理",
+        f"# 日志{common.log_policy_text(config)}，mongodb-log-clean.timer 每日 03:10 清理",
         "storage:",
         f"  dbPath: {config['data_dir']}",
         "systemLog:",
@@ -183,8 +183,14 @@ def _fail(msg):
 
 
 def _sh(config, auth=False):
-    """本机 mongosh 命令前缀（鉴权走 admin 库）。"""
-    base = f"{config['prefix']}/bin/mongosh --host 127.0.0.1 --port {config['port']} --quiet"
+    """本机 mongosh 命令前缀（鉴权走 admin 库）。
+
+    openSUSE /etc/ssl/openssl.cnf 含 rh-allow-sha1-signatures 等 mongosh 内嵌 OpenSSL
+    不识别的选项，启动即报 "OpenSSL configuration error"。置 OPENSSL_CONF=/dev/null
+    跳过系统配置解析（组件走本地非 TLS 连接，无副作用，三家族通用）。
+    """
+    base = (f"OPENSSL_CONF=/dev/null {config['prefix']}/bin/mongosh "
+            f"--host 127.0.0.1 --port {config['port']} --quiet")
     if auth:
         base += (f" -u admin -p '{config['admin_pass']}' --authenticationDatabase admin")
     return base
@@ -516,13 +522,13 @@ def query_status(config):
         ["监听端口", port], ["安装目录", prefix],
         ["配置文件", f"{prefix}/conf/mongod.conf"], ["数据目录", f"{prefix}/data"],
         ["日志目录", f"{prefix}/logs"], ["鉴权", "强制开启（admin/root）"],
-        ["日志清理", "mongodb-log-clean.timer（保留 30 天 / 上限 5GB）"]]})
+        ["日志清理", f"mongodb-log-clean.timer（{common.log_policy_text(config)}）"]]})
     if config.get("_MODE") == "replica" and config.get("hosts"):
         ssh = common.ssh_for(config, config["hosts"][0])
         if ssh is not None:
             try:
                 _, rs_out, _ = ssh.exec_cmd(
-                    f"{prefix}/bin/mongosh --host 127.0.0.1 --port {port} "
+                    f"OPENSSL_CONF=/dev/null {prefix}/bin/mongosh --host 127.0.0.1 --port {port} "
                     f"-u admin -p '{config.get('admin_pass', '')}' --authenticationDatabase admin --quiet "
                     '--eval \'const s=rs.status(); print(s.set+" "+s.members.map(m=>m.name+"="+m.stateStr).join(", "))\'',
                     print_output=False)
@@ -553,7 +559,7 @@ BUNDLE = {
     "rpms": DEPS,
     "manifest": lambda p: {"mongodb_version": p.get("version") or "7.0.14",
                            "mongosh_version": MONGOSH_VER},
-    "name": lambda p, el: (f"mongodb-offline-{p.get('version') or '7.0.14'}-el{el}-"
+    "name": lambda p, el: (f"mongodb-offline-{p.get('version') or '7.0.14'}-{el}-"
                            f"{datetime.now().strftime('%Y%m%d')}.tar.gz"),
 }
 

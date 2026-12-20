@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
-"""ClickHouse 组件：单机（1~8 台独立实例）/ 集群（3 节点 1 分片 3 副本 + 内置 keeper），rpm 安装。
+"""ClickHouse 组件：单机（1~8 台独立实例）/ 集群（3 节点 1 分片 3 副本 + 内置 keeper）。
 
-- Ali 镜像 rpm 三件套（server/client/common-static，静态构建零外部依赖），rpm 自带 systemd unit
+- Ali 镜像 rpm 三件套（server/client/common-static，静态构建零外部依赖）；
+  RHEL 系 dnf 安装（rpm 自带 unit），Ubuntu 系 rpm2cpio|cpio 解包直装 + 自管 unit
+  （静态二进制无 rpm 数据库依赖，真机 repodata 确证文件名无 release 段）
 - 集群免 ZooKeeper：每节点内置 clickhouse-keeper（Raft），ReplicatedMergeTree 3 副本
 - 配置为 config.d/users.d 覆盖片段：单机 dk-custom.xml 可编辑（端口/身份键按主机强制重写），
   集群片段逐台派生（只读），用户片段只读
@@ -29,6 +31,12 @@ KEEPER_PORT = 9181
 RAFT_PORT = 9234
 CLUSTER_NAME = "dk_cluster"
 TOOL_CHECK = "command -v clickhouse-server && command -v clickhouse-client"
+RPM_NAMES = ("clickhouse-common-static", "clickhouse-server", "clickhouse-client")
+
+
+def rpm_filename(name, ver, arch="x86_64"):
+    """Ali 镜像 rpm 真实文件名（repodata 确证：无 release 段）。"""
+    return f"{name}-{ver}.{arch}.rpm"
 
 FORM = [
     {"key": "version", "label": "ClickHouse 版本", "type": "text", "default": DEFAULT_VERSION,
@@ -43,7 +51,8 @@ FORM = [
      "placeholder": "至少 6 位"},
     {"key": "repo_url", "label": "yum 源 baseurl 覆盖（可选，填写则优先使用）",
      "short": "源地址覆盖", "type": "text", "online_only": True, "wide": True,
-     "placeholder": DEFAULT_REPO},
+     "placeholder": DEFAULT_REPO,
+     "hint": "RHEL 系作 yum 源；Ubuntu 系作 rpm 直链基址（rpm2cpio 解包直装）"},
     {"key": "offline_bundle", "label": "离线包路径（控制端）", "short": "离线包路径",
      "type": "text", "required": True, "offline_only": True, "wide": True,
      "placeholder": "data/bundles/clickhouse-offline-....tar.gz", "bundle_pick": True},
@@ -57,7 +66,7 @@ STAGE_WEIGHTS = {"deps": 10, "pkg": 40, "conf": 15, "service": 20, "verify": 15}
 
 MODES = {
     "single": {
-        "label": "单机部署", "desc": "rpm 安装 clickhouse-server，systemd 托管；多台则逐机独立部署",
+        "label": "单机部署", "desc": "rpm 安装 clickhouse-server（Ubuntu 系 rpm2cpio 解包直装），systemd 托管；多台则逐机独立部署",
         "hosts": {"min": 1, "max": 8}, "role": "single",
         "hint": "填写 1~8 台，每台部署独立单机实例", "add_label": "+ 添加机器",
         "stage_weights": STAGE_WEIGHTS,
@@ -217,6 +226,64 @@ def _fail(msg):
     return False
 
 
+def _uses_rpm_extract(fam):
+    """debian/suse 无 dk 官方 yum 源（suse 更无 dnf）：走 rpm2cpio 解包直装 + 自管 unit。
+
+    openSUSE 为 RPM 原生发行版，官方 clickhouse rpm 可直接解包，无需 RHEL yum repo。
+    """
+    return fam in ("debian", "suse")
+
+
+def _unit():
+    """debian 解包安装无 rpm scriptlet：自管 unit（语义对齐官方 rpm unit）。"""
+    return """[Unit]
+Description=ClickHouse Server (deploykit)
+After=network.target
+
+[Service]
+Type=notify
+User=clickhouse
+Group=clickhouse
+ExecStart=/usr/bin/clickhouse-server --config-file=/etc/clickhouse-server/config.xml --pid-file=/run/clickhouse-server/clickhouse-server.pid
+LimitNOFILE=500000
+LimitCORE=infinity
+TimeoutStartSec=300
+Restart=always
+RestartSec=30
+RuntimeDirectory=clickhouse-server
+RuntimeDirectoryMode=0755
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_IPC_LOCK CAP_SYS_NICE
+AmbientCapabilities=CAP_NET_ADMIN CAP_IPC_LOCK CAP_SYS_NICE
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def _install_extract(ssh, config, paths):
+    """debian 系：rpm2cpio 解包直装（静态二进制）+ 运行用户/目录/自管 unit。"""
+    ok, msg = common.run_cmds(ssh, [
+        f"cd / && rpm2cpio {paths['clickhouse-common-static']} | cpio -idm --quiet",
+        f"cd / && rpm2cpio {paths['clickhouse-server']} | cpio -idm --quiet",
+        f"cd / && rpm2cpio {paths['clickhouse-client']} | cpio -idm --quiet",
+        "for t in server client keeper local; do "
+        "[ -e /usr/bin/clickhouse-$t ] || ln -s clickhouse /usr/bin/clickhouse-$t; done",
+        f"mkdir -p {DATA_DIR} {LOG_DIR} {CONF_DIR}/config.d {CONF_DIR}/users.d /etc/clickhouse-client",
+    ], timeout=900)
+    if not ok:
+        return False, f"rpm2cpio 解包失败: {msg}"
+    ok, msg = common.ensure_user(ssh, RUN_USER)
+    if not ok:
+        return False, f"创建运行用户失败: {msg}"
+    ok, msg = common.run_cmds(ssh, [
+        f"chown -R {RUN_USER}:{RUN_USER} {DATA_DIR} {LOG_DIR} {CONF_DIR} /etc/clickhouse-client",
+        "test -x /usr/bin/clickhouse && test -x /usr/bin/clickhouse-server",
+    ])
+    if not ok:
+        return False, f"解包后目录/二进制校验失败: {msg}"
+    return common.install_systemd_unit(ssh, "clickhouse-server", _unit(), enable=False)
+
+
 def _cli(config, sql):
     return (f"clickhouse-client --host 127.0.0.1 --port {config['tcp_port']} "
             f"--password {shlex.quote(str(config['ck_pass']))} --query {shlex.quote(sql)}")
@@ -253,12 +320,39 @@ def deploy_one(config, host=None, node_id=1, verify=True):
         if not ok:
             return _fail(f"防火墙开放端口失败: {msg}")
 
-        ctx.stage("pkg", "安装 ClickHouse rpm", 0)
+        ctx.stage("pkg", "安装 ClickHouse", 0)
+        fam = common.os_family.detect(ssh)["family"]
         if config.get("_OFFLINE"):
-            # 三件套已由离线准备阶段从 RPM 闭包安装
-            ok, msg = common.run_cmds(ssh, [TOOL_CHECK])
+            if _uses_rpm_extract(fam):
+                paths = {k: config["_OFFLINE_FILES"][k] for k in RPM_NAMES}
+                ok, msg = _install_extract(ssh, config, paths)
+                if not ok:
+                    return _fail(msg)
+            else:
+                # 三件套已由离线准备阶段从 RPM 闭包安装
+                ok, msg = common.run_cmds(ssh, [TOOL_CHECK])
+                if not ok:
+                    return _fail("离线 rpm 未就绪（clickhouse-server/client 校验失败）")
+        elif _uses_rpm_extract(fam):
+            ok, msg = common.install_deps(ssh, "rpm2cpio cpio curl")
             if not ok:
-                return _fail("离线 rpm 未就绪（clickhouse-server/client 校验失败）")
+                return _fail(f"依赖安装失败: {msg}")
+            _, arch, _ = ssh.exec_cmd("uname -m", print_output=False)
+            arch = (arch or "x86_64").strip()
+            rd = "/tmp/dk-clickhouse-rpms"
+            ok, msg = common.run_cmds(ssh, [f"mkdir -p {rd}"])
+            if not ok:
+                return _fail(msg)
+            base = config.get("repo_url") or DEFAULT_REPO
+            paths = {}
+            for n in RPM_NAMES:
+                fn = rpm_filename(n, ver, arch)
+                if not common.download(ssh, base + fn, f"{rd}/{fn}")[0]:
+                    return _fail(f"{n} rpm 下载失败（{base}）")
+                paths[n] = f"{rd}/{fn}"
+            ok, msg = _install_extract(ssh, config, paths)
+            if not ok:
+                return _fail(msg)
         else:
             ok, msg = common.write_remote_file(ssh, REPO_FILE, render_repo(config))
             if not ok:
@@ -449,7 +543,7 @@ def query_status(config):
           ["Native TCP 端口", config.get("tcp_port") or 9000],
           ["Interserver 端口", INTER_PORT],
           ["数据目录", DATA_DIR], ["配置目录", CONF_DIR], ["日志目录", LOG_DIR],
-          ["日志清理", "clickhouse-log-clean.timer（保留 30 天 / 上限 5GB）"]]
+          ["日志清理", f"clickhouse-log-clean.timer（{common.log_policy_text(config)}）"]]
     if cluster:
         kv.insert(2, ["Keeper", f"{KEEPER_PORT} client / {RAFT_PORT} raft（3 节点 Raft）"])
         kv.insert(3, ["集群拓扑", f"{CLUSTER_NAME}：1 分片 × 3 副本（ReplicatedMergeTree）"])
@@ -459,14 +553,18 @@ def query_status(config):
 
 def teardown(config):
     """声明式卸载：rpm 卸载 + 数据/配置/日志全清（含 keeper coordination）。"""
-    return {"units": ["clickhouse-server"],
-            "dirs": [DATA_DIR, LOG_DIR, CONF_DIR, "/etc/clickhouse-client",
-                     bundle_generic.remote_dir(KEY), "/tmp/dk-clickhouse-*"],
+    return {"units": ["clickhouse-server", "clickhouse-keeper"],
+            "dirs": [DATA_DIR, LOG_DIR, CONF_DIR, "/etc/clickhouse-client", "/etc/clickhouse-keeper",
+                     bundle_generic.remote_dir(KEY), "/tmp/dk-clickhouse-*", "/tmp/dk-clickhouse-rpms"],
             "users": [RUN_USER],
             "ports": [config.get("port") or 8123, config.get("tcp_port") or 9000,
                       INTER_PORT, KEEPER_PORT, RAFT_PORT],
             "extra_cmd": ("dnf remove -y clickhouse-server clickhouse-client clickhouse-common-static "
                           ">/dev/null 2>&1 || true; "
+                          "rm -f /usr/bin/clickhouse*; "
+                          # rpm 附带 SysV 脚本：不清则 systemd-sysv-generator 仍生成 unit
+                          "rm -f /etc/init.d/clickhouse-server /etc/rc*.d/[SK]??clickhouse-server; "
+                          "systemctl daemon-reload >/dev/null 2>&1 || true; "
                           f"rm -f {REPO_FILE}")}
 
 
@@ -477,16 +575,27 @@ def _rpms(p):
                     ("clickhouse-server", "clickhouse-client", "clickhouse-common-static"))
 
 
+def _bundle_downloads(p):
+    """debian 系离线包：三件套 rpm 作发行包（目标机解包直装）；rhel 走 rpm 闭包。"""
+    if not _uses_rpm_extract(p.get("_family")):
+        return []
+    return [{"key": n, "label": f"获取 {n} rpm", "local_param": f"package_{n}",
+             "filename": lambda p, n=n: rpm_filename(n, p.get("version") or DEFAULT_VERSION),
+             "urls": lambda p, n=n: [((p.get("repo_url") or DEFAULT_REPO).rstrip("/") + "/")
+                                     + rpm_filename(n, p.get("version") or DEFAULT_VERSION)]}
+            for n in RPM_NAMES]
+
+
 BUNDLE = {
     "component": KEY,
-    "downloads": [],
-    "rpms": _rpms,
-    "repo_setup": lambda p: [
+    "downloads": _bundle_downloads,
+    "rpms": lambda p: ("rpm2cpio cpio curl tar" if _uses_rpm_extract(p.get("_family")) else _rpms(p)),
+    "repo_setup": lambda p: [] if _uses_rpm_extract(p.get("_family")) else [
         "cat > /etc/yum.repos.d/dk-clickhouse.repo << 'DKCKEOF'\n"
         + render_repo({"repo_url": p.get("repo_url") or DEFAULT_REPO}) + "\nDKCKEOF"],
-    "repo_cleanup": lambda p: [f"rm -f {REPO_FILE}"],
+    "repo_cleanup": lambda p: [] if _uses_rpm_extract(p.get("_family")) else [f"rm -f {REPO_FILE}"],
     "manifest": lambda p: {"clickhouse_version": p.get("version") or DEFAULT_VERSION},
-    "name": lambda p, el: (f"clickhouse-offline-{p.get('version') or DEFAULT_VERSION}-el{el}-"
+    "name": lambda p, el: (f"clickhouse-offline-{p.get('version') or DEFAULT_VERSION}-{el}-"
                            f"{datetime.now().strftime('%Y%m%d')}.tar.gz"),
 }
 
@@ -509,7 +618,9 @@ SPEC = {
     "teardown": teardown,
     "log_dirs": lambda c: [LOG_DIR],
     "offline_prepare": lambda config, ctx: bundle_generic.prepare_hosts(
-        config, ctx, KEY, TOOL_CHECK),
+        config, ctx, KEY,
+        "command -v rpm2cpio >/dev/null 2>&1 && command -v cpio >/dev/null 2>&1"
+        if _uses_rpm_extract(common.first_host_family(config)) else TOOL_CHECK),
 }
 
 

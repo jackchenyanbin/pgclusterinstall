@@ -213,7 +213,7 @@ def render_properties(config, ip=None):
         f"（外接 {db_type.upper()}）" if external else "（内嵌 Derby）")
     lines = [
         "# 由 deploykit 生成 · Nacos " + label,
-        "# 日志保留 30 天 / 总量上限 5GB，nacos-log-clean.timer 每日 03:10 清理",
+        f"# 日志{common.log_policy_text(config)}，nacos-log-clean.timer 每日 03:10 清理",
         f"nacos.server.main.port={port}",
         "nacos.server.contextPath=/nacos",
         f"nacos.console.port={config.get('console_port', 8080)}",
@@ -935,7 +935,7 @@ def query_status(config):
             ["控制台", " / ".join(f"http://{ip}:{config.get('console_port', 8080)}/"
                                   for ip in config.get("hosts", [])[:3])],
             ["安装目录", bp], ["日志目录", f"{bp}/logs"],
-            ["日志清理", "nacos-log-clean.timer（保留 30 天 / 上限 5GB）"]]
+            ["日志清理", f"nacos-log-clean.timer（{common.log_policy_text(config)}）"]]
     out["sections"].append({"title": "部署信息", "kv": info})
     return out
 
@@ -962,7 +962,7 @@ BUNDLE = {
     }],
     "rpms": DEPS,
     "manifest": lambda p: {"nacos_version": p.get("version") or DEFAULT_VERSION},
-    "name": lambda p, el: (f"nacos-offline-{p.get('version') or DEFAULT_VERSION}-el{el}-"
+    "name": lambda p, el: (f"nacos-offline-{p.get('version') or DEFAULT_VERSION}-{el}-"
                            f"{datetime.now().strftime('%Y%m%d')}.tar.gz"),
 }
 

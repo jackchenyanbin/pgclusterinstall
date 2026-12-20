@@ -12,7 +12,8 @@ from pgdeploy import context
 from .. import common, runner, bundle_generic
 
 RUN_USER = "nginx"
-COMPILE_DEPS = "gcc make pcre2-devel zlib-devel openssl-devel"
+# libcrypt-dev：Ubuntu 24.04+ glibc 拆出 libcrypt，编译需 crypt.h（rhel 系 libcrypt-devel 随 glibc 自带）
+COMPILE_DEPS = "gcc make pcre2-devel zlib-devel openssl-devel libcrypt-dev"
 TOOL_CHECK = "gcc --version >/dev/null 2>&1 && make --version >/dev/null 2>&1"
 
 FORM = [
@@ -22,6 +23,7 @@ FORM = [
      "watch": True, "summary": True, "port": True},
     {"key": "base_path", "label": "安装目录", "type": "text", "default": "/opt/nginx",
      "placeholder": "/opt/nginx", "watch": True, "summary": True},
+    # 日志保留策略字段（log_keep_days/log_max_mb）由 registry 注册时统一注入
     {"key": "package", "label": "本地 Nginx 源码包（可选，留空则在线下载）",
      "short": "Nginx 源码包", "type": "file", "online_only": True, "wide": True,
      "placeholder": "D:/packages/nginx-1.26.2.tar.gz"},
@@ -77,8 +79,10 @@ def validate_package(config):
 
 def render_nginx_conf(config):
     """渲染完整 nginx.conf（部署与预览同一来源）。"""
+    keep = int(config.get("log_keep_days") or common.LOG_KEEP_DAYS)
+    cap = int(config.get("log_max_mb") or common.LOG_MAX_MB)
     return f"""# 由 deploykit 生成 · Nginx 单机
-# 日志保留 30 天 / 总量上限 5GB，nginx-log-clean.timer 每日 03:10 清理
+# 日志每日 00:00 切分（nginx-log-rotate.timer），保留 {keep} 天 / 总量上限 {cap}MB（nginx-log-clean.timer 每日 03:10 清理）
 user  {RUN_USER};
 worker_processes  auto;
 error_log  logs/error.log;
@@ -188,7 +192,7 @@ def deploy_single(config):
             if not ok:
                 return _fail("离线工具链不完整（gcc/make 校验失败）")
         else:
-            ok, msg = common.install_deps(ssh, f"{COMPILE_DEPS} wget tar")
+            ok, msg = common.install_deps(ssh, f"{COMPILE_DEPS} wget tar curl")
             if not ok:
                 return _fail(f"编译依赖安装失败: {msg}")
 
@@ -211,9 +215,17 @@ def deploy_single(config):
             return _fail(f"源码解压失败: {msg}")
 
         ctx.stage("build", "编译安装", 0)
+        # gcc15+ 新增 -Wunterminated-string-initialization 告警，nginx≤1.26 的 http_v2
+        # HPACK 静态表触发 -Werror；按 gcc 主版本条件降级（旧 gcc 不认识该选项）
+        cc_opt = ""
+        code, gout, _ = ssh.exec_cmd("gcc -dumpversion", print_output=False)
+        gmaj = gout.strip().split(".")[0]
+        if code == 0 and gmaj.isdigit() and int(gmaj) >= 15:
+            cc_opt = ' --with-cc-opt="-Wno-error=unterminated-string-initialization"'
         for cmd in (
             f"cd {src} && ./configure --prefix={prefix} "
-            "--with-http_ssl_module --with-http_v2_module --with-http_stub_status_module",
+            "--with-http_ssl_module --with-http_v2_module --with-http_stub_status_module"
+            + cc_opt,
             f"cd {src} && make -j$(nproc)",
             f"cd {src} && make install",
         ):
@@ -304,15 +316,18 @@ def query_status(config):
     out["sections"].append({"title": "部署信息", "kv": [
         ["监听端口", port], ["安装目录", prefix],
         ["配置文件", f"{prefix}/conf/nginx.conf"], ["日志目录", f"{prefix}/logs"],
-        ["日志清理", "nginx-log-clean.timer（保留 30 天 / 上限 5GB）"]]})
+        ["日志切分", "nginx-log-rotate.timer（每日 00:00 切分并重开日志）"],
+        ["日志清理", f"nginx-log-clean.timer（保留 {int(config.get('log_keep_days') or common.LOG_KEEP_DAYS)} 天 / "
+                    f"上限 {int(config.get('log_max_mb') or common.LOG_MAX_MB)}MB）"]]})
     return out
 
 
 def teardown(config):
     """声明式卸载规格（手动卸载无表单参数时用默认路径）。"""
     bp = config.get("prefix") or config.get("base_path") or "/opt/nginx"
-    return {"units": ["nginx"],
+    return {"units": ["nginx"], "log_rotate": True,
             "dirs": [bp, bundle_generic.remote_dir("nginx"), "/tmp/nginx-*"],
+            "files": ["/opt/scripts/nginx_log_clean.sh", "/opt/scripts/nginx_log_rotate.sh"],
             "users": [RUN_USER], "ports": [config.get("port") or 80]}
 
 
@@ -323,9 +338,9 @@ BUNDLE = {
         "filename": lambda p: f"nginx-{p.get('version') or '1.26.2'}.tar.gz",
         "urls": lambda p: default_urls(p.get("version") or "1.26.2"),
     }],
-    "rpms": f"{COMPILE_DEPS} wget tar",
+    "rpms": f"{COMPILE_DEPS} wget tar curl",
     "manifest": lambda p: {"nginx_version": p.get("version") or "1.26.2"},
-    "name": lambda p, el: (f"nginx-offline-{p.get('version') or '1.26.2'}-el{el}-"
+    "name": lambda p, el: (f"nginx-offline-{p.get('version') or '1.26.2'}-{el}-"
                            f"{datetime.now().strftime('%Y%m%d')}.tar.gz"),
 }
 
@@ -347,6 +362,8 @@ SPEC = {
     "run_bundle": lambda params, ctx: bundle_generic.run_bundle(BUNDLE, params, ctx),
     "teardown": teardown,
     "log_dirs": lambda c: [c.get("logs_dir", "/opt/nginx/logs")],
+    "log_rotate": lambda c: {"dirs": [c.get("logs_dir", "/opt/nginx/logs")],
+                             "reopen": f"{c.get('prefix', '/opt/nginx')}/sbin/nginx -s reopen"},
     "offline_prepare": lambda config, ctx: bundle_generic.prepare_hosts(
         config, ctx, "nginx", TOOL_CHECK),
 }

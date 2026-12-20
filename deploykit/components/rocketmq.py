@@ -151,7 +151,7 @@ def render_broker_conf(config, node_id=1, ip=None):
     cluster = config.get("_MODE") == "cluster"
     lines = [
         "# 由 deploykit 生成 · RocketMQ " + ("集群（DLedger 3 副本）" if cluster else "单机"),
-        "# 日志保留 30 天 / 总量上限 5GB，rocketmq-log-clean.timer 每日清理",
+        f"# 日志{common.log_policy_text(config)}，rocketmq-log-clean.timer 每日清理",
         f"brokerClusterName={CLUSTER_NAME if cluster else 'DefaultCluster'}",
         f"brokerName={BROKER_GROUP if cluster else 'broker-a'}",
         f"brokerIP1={ip}",
@@ -270,9 +270,21 @@ def _fail(msg):
 
 
 def _java_home(ssh):
-    """headless JDK 无 javac，runserver.sh 探测会失败 → 显式派生 JAVA_HOME。"""
-    code, out, _ = ssh.exec_cmd(
-        "readlink -f $(command -v java) | sed 's|/bin/java$||'", print_output=False)
+    """显式派生 JAVA_HOME（headless JDK 无 javac，runserver.sh 探测会失败）。
+
+    跨家族稳健：readlink java 在 RHEL/Ubuntu（alternatives 链）可得 .../jvm/<ver>/bin/java；
+    但 openSUSE 的 /usr/bin/java 是 alts 启动器（readlink 止于 /usr/bin/alts，无 bin/java 子路径），
+    真实 JVM 在 /usr/lib64/jvm/java-21-openjdk-21（lib64 非 lib，且默认 java 可能为更高版本）。
+    故逐候选校验 $cand/bin/java 可执行，优先命中 java-21（组件 DEPS 意图版本），
+    末位以运行中 JVM 自报的 java.home 兜底（不依赖包名/目录布局）。
+    """
+    script = ('for c in "$(readlink -f $(command -v java) 2>/dev/null | sed \'s|/bin/java$||\')" '
+              '/usr/lib/jvm/jre-21-openjdk /usr/lib/jvm/java-21-openjdk '
+              '/usr/lib/jvm/java-21-openjdk-headless '
+              '/usr/lib64/jvm/java-21-openjdk-21 /usr/lib64/jvm/java-21-openjdk '
+              '"$(java -XshowSettings:properties -version 2>&1 | sed -n \'s|.*java.home = ||p\' | head -1)"; '
+              'do [ -x "$c/bin/java" ] && { echo "$c"; break; }; done')
+    code, out, _ = ssh.exec_cmd(script, print_output=False)
     return out.strip() if code == 0 else ""
 
 
@@ -292,6 +304,26 @@ def _wait_admin(ssh, config, args, ns, expect=None, tries=30, interval=2, timeou
         code, out, err = ssh.exec_cmd(_admin_cmd(config, args, ns),
                                       print_output=False, timeout=timeout)
         if code == 0 and (expect is None or expect in out):
+            return True, out
+        ssh.exec_cmd(f"sleep {interval}", print_output=False)
+    return False, ((out or "") + (err or "")).strip()
+
+
+def _wait_leader(ssh, config, ns, tries=60, interval=3, timeout=120):
+    """等待 DLedger 选出主（clusterList 出现 BID 0 行）。
+
+    broker 注册到 NameServer 早于 raft 选主完成：仅 expect=BROKER_GROUP 通过时
+    主节点可能尚未产生，此时 Producer 因无 master 写路由立即失败（空输出）。
+    该时序为 raft 共识固有，跨发行版共有（与 openSUSE/RHEL/Ubuntu 无关）。
+    clusterList 第 3 列 BID==0 即主已就绪。
+    """
+    out = ""
+    for _ in range(tries):
+        context.check_cancel()
+        code, out, err = ssh.exec_cmd(_admin_cmd(config, "clusterList", ns),
+                                      print_output=False, timeout=timeout)
+        rows = [l for l in out.splitlines() if BROKER_GROUP in l]
+        if code == 0 and any(len(r.split()) > 2 and r.split()[2] == "0" for r in rows):
             return True, out
         ssh.exec_cmd(f"sleep {interval}", print_output=False)
     return False, ((out or "") + (err or "")).strip()
@@ -508,15 +540,27 @@ def deploy_cluster(config):
         ok, out = _wait_admin(ssh, config, "clusterList", ns, expect=BROKER_GROUP, tries=45)
         if not ok:
             return _fail(f"DLedger broker 组未注册: {out[-300:]}")
-        # 真实发送 1000 条（example.Producer 不读 stdin，SEND_OK 即选主成功可写）
+        # 注册 ≠ 选主：等 clusterList 出现 BID 0 主行后再发送（选主前 Producer 无
+        # master 写路由会空输出失败）。跨家族通用等待，不引入发行版专有分支。
+        ok, out = _wait_leader(ssh, config, ns)
+        if not ok:
+            return _fail(f"DLedger 未选出主节点(BID 0): {out[-300:]}")
+        # 真实发送 1000 条（example.Producer 不读 stdin，SEND_OK 即选主成功可写）；
+        # 选主瞬间路由缓存可能未刷新，重试若干次直至 SEND_OK。
         bp = config["prefix"]
         jh = config.get("_JAVA_HOME") or "/usr/lib/jvm/jre-21-openjdk"
-        code, out, err = ssh.exec_cmd(
-            f"export JAVA_HOME={jh}; export JAVA_OPT_EXT=-Duser.home={bp}; "
-            f"export NAMESRV_ADDR={shlex.quote(ns)}; "
-            f"sh {bp}/bin/tools.sh org.apache.rocketmq.example.quickstart.Producer",
-            print_output=False, timeout=600)
-        if code != 0 or "SEND_OK" not in out:
+        prod = (f"export JAVA_HOME={jh}; export JAVA_OPT_EXT=-Duser.home={bp}; "
+                f"export NAMESRV_ADDR={shlex.quote(ns)}; "
+                f"sh {bp}/bin/tools.sh org.apache.rocketmq.example.quickstart.Producer")
+        sent = False
+        for _ in range(5):
+            context.check_cancel()
+            code, out, err = ssh.exec_cmd(prod, print_output=False, timeout=600)
+            if code == 0 and "SEND_OK" in out:
+                sent = True
+                break
+            ssh.exec_cmd("sleep 8", print_output=False)
+        if not sent:
             return _fail(f"集群真实发送验证失败: {(err or out)[-300:]}")
     finally:
         ssh.close()
@@ -601,7 +645,7 @@ def query_status(config):
           ["安装目录", bp], ["配置文件", f"{bp}/conf/dk-broker.conf"],
           ["数据目录", f"{bp}/data/store"], ["日志目录", f"{bp}/logs"],
           ["Broker JVM 堆", f"{config.get('heap_mb') or 2048}MB（NameServer 512MB）"],
-          ["日志清理", "rocketmq-log-clean.timer（保留 30 天 / 上限 5GB）"]]
+          ["日志清理", f"rocketmq-log-clean.timer（{common.log_policy_text(config)}）"]]
     if cluster:
         kv.insert(4, ["DLedger", f"{DLEDGER_PORT}（{BROKER_GROUP} 3 副本 Raft）"])
     out["sections"].append({"title": "部署信息", "kv": kv})
@@ -631,7 +675,7 @@ BUNDLE = {
     }],
     "rpms": DEPS,
     "manifest": lambda p: {"rocketmq_version": p.get("version") or DEFAULT_VERSION},
-    "name": lambda p, el: (f"rocketmq-offline-{p.get('version') or DEFAULT_VERSION}-el{el}-"
+    "name": lambda p, el: (f"rocketmq-offline-{p.get('version') or DEFAULT_VERSION}-{el}-"
                            f"{datetime.now().strftime('%Y%m%d')}.tar.gz"),
 }
 

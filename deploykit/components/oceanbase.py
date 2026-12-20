@@ -5,6 +5,9 @@
   EL10 实测可装（rpm --nodeps --nosignature）；无 all-in-one 包，如实采用 obd 方案
 - obd mirror clone 本地 rpm → 自定义 mini yaml（production_mode false）→
   obd cluster deploy/start；systemd oneshot 包装 obd 开机自启
+- Ubuntu/debian：obd 仅支持 rpm 系，改手动 observer——rpm2cpio 解包
+  oceanbase-ce/ce-libs 直装（libaio 随 ce-libs 自带，LD_LIBRARY_PATH 引入），
+  mariadb 客户端 bootstrap + 改密；systemd oneshot 包装启动脚本
 - Rocky 10 准入适配：limits.d nofile 20000/stack unlimited + sysctl
   aio-max-nr/max_map_count/file-max（独立 conf 文件，卸载按文件清理）
 - root@sys 密码在 yaml root_password 显式指定（否则 obd 随机生成）；
@@ -43,6 +46,17 @@ RPM_PATTERNS = {
     "libobclient": lambda ver: r"^libobclient-[\d.]+-\d+\.el8\.x86_64\.rpm$",
 }
 
+
+def _uses_manual_observer(fam):
+    """是否走手动 observer（rpm2cpio 解包直装）而非 obd。
+
+    obd 仅适配 RHEL 系在线部署：其 "Remote repository install" 插件会访问
+    mirrors.oceanbase.com 并在远端配 yum repo，在非 RHEL 或镜像不可达环境下失败。
+    debian（无 rpm 生态）与 suse（openSUSE 虽 rpm 原生但 obd 镜像/yum 依赖不适配）
+    统一复用手动 observer 路线，不依赖 obd/mirrors.oceanbase.com。
+    """
+    return fam in ("debian", "suse")
+
 FORM = [
     {"key": "version", "label": "OceanBase CE 版本", "type": "text", "default": DEFAULT_VERSION,
      "placeholder": "4.3.5.6", "watch": True, "summary": True,
@@ -75,7 +89,7 @@ STAGE_WEIGHTS = {"deps": 10, "pkg": 25, "conf": 10, "deploy": 15, "start": 25, "
 
 MODES = {
     "single": {
-        "label": "单机部署", "desc": "obd + rpm 本地镜像，mini 规格单节点；systemd 包装开机自启；多台则逐机独立部署",
+        "label": "单机部署", "desc": "obd + rpm 本地镜像（Ubuntu 手动 observer 解包直装），mini 规格单节点；systemd 包装开机自启；多台则逐机独立部署",
         "hosts": {"min": 1, "max": 8}, "role": "single",
         "hint": "填写 1~8 台，每台部署独立单机实例", "add_label": "+ 添加机器",
         "stage_weights": STAGE_WEIGHTS,
@@ -216,14 +230,22 @@ def _fail(msg):
     return False
 
 
-def _obclient(config, sql, host="127.0.0.1"):
+def _obclient(config, sql, host="127.0.0.1", use_pass=True):
+    # bootstrap/改密阶段 root@sys 尚未设密，带密码必报 1045（真机确证）
+    pw = f"-p{shlex.quote(config['root_pass'])} " if use_pass else ""
+    if _uses_manual_observer(config.get("_FAMILY")):
+        # Ubuntu/openSUSE mariadb 客户端默认强制 SSL，OB 不支持须 --skip-ssl（真机确证）
+        return (f"mariadb --skip-ssl -h{host} -P{config['port']} -uroot@sys "
+                f"{pw}-A -e {shlex.quote(sql)}")
     return (f"obclient -h{host} -P{config['port']} -uroot@sys "
-            f"-p{shlex.quote(config['root_pass'])} -A -e {shlex.quote(sql)}")
+            f"{pw}-A -e {shlex.quote(sql)}")
 
 
 def _system_tuning(ssh):
     """obd 准入：nofile≥20000 / stack unlimited / aio-max-nr / max_map_count / file-max。"""
     ok, msg = common.run_cmds(ssh, [
+        # openSUSE Tumbleweed 默认不预置 /etc/security/limits.d（RHEL 有），写入前先建目录
+        f"mkdir -p {os.path.dirname(LIMITS_FILE)} {os.path.dirname(SYSCTL_FILE)}",
         f"printf '* soft nofile 20000\\n* hard nofile 20000\\n"
         f"* soft stack unlimited\\n* hard stack unlimited\\n' > {LIMITS_FILE}",
         f"printf 'fs.aio-max-nr = 1048576\\nvm.max_map_count = 655360\\n"
@@ -234,11 +256,13 @@ def _system_tuning(ssh):
 
 
 def _install_pkg(ssh, config):
-    """rpm 四件套获取与安装 + obd mirror clone：离线包 > 在线列目录下载。"""
+    """rpm 获取与安装：rhel 四件套 + obd mirror clone；manual（debian/suse）两件套 rpm2cpio 解包直装。"""
     rd = config["rpm_dir"]
+    manual = _uses_manual_observer(config.get("_FAMILY"))
+    keys = ("oceanbase-ce", "oceanbase-ce-libs") if manual else tuple(RPM_PATTERNS)
     if config.get("_OFFLINE"):
         # prepare_hosts 已上传发行包到目标机，_OFFLINE_FILES 为完整远端路径
-        paths = dict(config["_OFFLINE_FILES"])
+        paths = {k: config["_OFFLINE_FILES"][k] for k in keys}
         print(f"使用离线包内 rpm: {', '.join(os.path.basename(v) for v in paths.values())}")
     else:
         code, out, err = ssh.exec_cmd(
@@ -248,15 +272,38 @@ def _install_pkg(ssh, config):
         all_names = sorted(set(re.findall(r'href="([^"]+\.rpm)"', out)))
         ver = config["version"]
         try:
-            names = {k: resolve_rpm(all_names, k, ver) for k in RPM_PATTERNS}
+            names = {k: resolve_rpm(all_names, k, ver) for k in keys}
         except RuntimeError as e:
             return False, str(e)
-        ok, msg = common.run_cmds(ssh, [f"mkdir -p {rd}"] + [
-            f"wget -q --tries=3 --timeout=120 -O {rd}/{n} {shlex.quote(MIRROR_BASE + n)}"
-            for n in names.values()], timeout=1800)
+        ok, msg = common.run_cmds(ssh, [f"mkdir -p {rd}"])
         if not ok:
-            return False, f"rpm 下载失败: {msg}"
-        paths = {k: f"{rd}/{n}" for k, n in names.items()}
+            return False, f"rpm 目录创建失败: {msg}"
+        paths = {}
+        for k, n in names.items():
+            ok, msg = common.download(ssh, MIRROR_BASE + n, f"{rd}/{n}", timeout=1800)
+            if not ok:
+                return False, f"rpm 下载失败: {n} {msg}"
+            paths[k] = f"{rd}/{n}"
+    if manual:
+        # rpm 内布局 home/admin/oceanbase/{bin,lib,etc}：解包到 / 后搬移到安装目录。
+        # OceanBase check_uid_before_start 要求安装/store 目录的首次创建者 uid 必须等于
+        # 启动 observer 的用户（RUN_USER）。root 解包会让 creator=root，随后 runuser admin
+        # 启动即报 "original uid=0" 拒绝启动（真机确证）——故解包/搬移全程以 RUN_USER 执行：
+        # 非 root cpio 无法 chown，强制所有文件归属 admin，creator==starter。
+        hp, bp = config["home_path"], config["prefix"]
+        ce, ce_libs = paths["oceanbase-ce"], paths["oceanbase-ce-libs"]
+        ok, msg = common.run_cmds(ssh, [
+            f"mkdir -p {bp} /home/admin && chown -R {RUN_USER}:{RUN_USER} {bp} /home/admin",
+            f"chmod 755 {os.path.dirname(ce)} && chmod 644 {ce} {ce_libs}",
+            f"runuser -u {RUN_USER} -- rm -rf /home/admin/oceanbase {hp}",
+            f"runuser -u {RUN_USER} -- bash -c 'cd / && rpm2cpio {ce} | cpio -idm --quiet \"./home/admin/oceanbase*\" "
+            f"&& rpm2cpio {ce_libs} | cpio -idm --quiet \"./home/admin/oceanbase*\"'",
+            f"runuser -u {RUN_USER} -- mv /home/admin/oceanbase {shlex.quote(hp)}",
+            f"test -x {hp}/bin/observer",
+        ], timeout=900)
+        if not ok:
+            return False, f"observer 解包安装失败: {msg}"
+        return True, ""
     ok, msg = common.run_cmds(ssh, [
         f"rpm -ivh --nodeps --nosignature --replacepkgs "
         f"{paths['libobclient']} {paths['obclient']} {paths['ob-deploy']}",
@@ -267,8 +314,107 @@ def _install_pkg(ssh, config):
     return True, ""
 
 
+def _unit_manual(config):
+    """debian 手动 observer：oneshot 包装启动/停止脚本（同 obd 包装模式）。"""
+    bp = config["prefix"]
+    return f"""[Unit]
+Description=OceanBase observer (deploykit manual)
+After=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/bash {bp}/start_observer.sh
+ExecStop=/bin/bash {bp}/stop_observer.sh
+TimeoutStartSec=1800
+TimeoutStopSec=600
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def _deploy_manual(ssh, config, ip):
+    """debian 手动 observer：目录/启动脚本 → 启动 → bootstrap → 改密 → systemd 包装。"""
+    bp, hp = config["prefix"], config["home_path"]
+    port, rpc = config["port"], config["rpc_port"]
+    ctx = context.get_current()
+    ctx.stage("conf", "准备 observer 目录与启动脚本", 0)
+    iface = ssh.exec_cmd(
+        "ip -4 route show default | awk '{print $5}' | head -1", print_output=False)[1].strip()
+    if not iface:
+        return False, "未找到默认路由网卡（observer -i 需要）"
+    opts = (f"memory_limit={config['memory_limit']},system_memory=1G,"
+            f"datafile_size={config['datafile_size']},log_disk_size={config['datafile_size']},"
+            f"cpu_count=16,production_mode=false,syslog_level=WARN,"
+            f"enable_syslog_recycle=true,max_syslog_file_count=4")
+    start = f"""#!/bin/bash
+# 由 deploykit 生成 · OceanBase 手动 observer 启动（Ubuntu 解包直装）
+# 幂等：部署中 observer 已由 nohup 拉起，systemctl enable --now 再跑一次
+# 会因端口/数据锁冲突二次启动失败（真机确证），已在跑则直接成功返回
+pgrep -x observer >/dev/null 2>&1 && exit 0
+export LD_LIBRARY_PATH={hp}/lib
+ulimit -n 20000
+ulimit -s unlimited
+cd {hp}
+exec runuser -u {RUN_USER} -- {hp}/bin/observer -i {iface} -p {port} -P {rpc} \\
+  -z zone1 -d {config['data_dir']} -r '{ip}:{rpc}:{port}' -c 1 -n {CLUSTER_NAME} \\
+  -o '{opts}'
+"""
+    stop = f"""#!/bin/bash
+pkill -x observer >/dev/null 2>&1 || true
+for i in $(seq 1 60); do pgrep -x observer >/dev/null || exit 0; sleep 2; done
+pkill -9 -x observer >/dev/null 2>&1 || true
+"""
+    ok, msg = common.run_cmds(ssh, [
+        # store/日志/run 目录同样须由 RUN_USER 首次创建（见 _install_pkg check_uid 说明）；
+        # observer 不自建存储子目录：sstable/clog/slog 缺失直接启动失败（真机确证）
+        f"runuser -u {RUN_USER} -- mkdir -p {config['data_dir']}/sstable "
+        f"{config['data_dir']}/clog {config['data_dir']}/slog {config['redo_dir']}/clog "
+        f"{hp}/log {hp}/run",
+    ])
+    if not ok:
+        return False, f"目录准备失败: {msg}"
+    for path, content in ((f"{bp}/start_observer.sh", start), (f"{bp}/stop_observer.sh", stop)):
+        ok, msg = common.write_remote_file(ssh, path, content, eof="OBSCRIPTEOF", mode="755")
+        if not ok:
+            return False, f"写入启动脚本失败: {msg}"
+
+    ctx.stage("deploy", "启动 observer", 0)
+    ok, msg = common.run_cmds(ssh, [f"nohup bash {bp}/start_observer.sh >/dev/null 2>&1 &"])
+    if not ok:
+        return False, f"observer 启动失败: {msg}"
+    if not common.wait_port(ssh, rpc, tries=90):
+        return False, f"observer RPC 端口 {rpc} 未监听（见 {hp}/log/observer.log）"
+    # OB 先开 RPC(2882) 后开 MySQL(2881)/租户就绪，仅等 RPC 就 bootstrap 会使首查 OB_TIMEOUT(4012)
+    if not common.wait_port(ssh, port, tries=60):
+        return False, f"observer MySQL 端口 {port} 未监听（见 {hp}/log/observer.log）"
+
+    ctx.stage("start", "bootstrap 与改密", 0)
+    boot = f"ALTER SYSTEM BOOTSTRAP ZONE 'zone1' SERVER '{ip}:{rpc}'"
+    ok = False
+    for _ in range(10):
+        code, out, err = ssh.exec_cmd(
+            _obclient(config, boot, use_pass=False), print_output=False, timeout=600)
+        if code == 0:
+            ok = True
+            break
+        ssh.exec_cmd("sleep 10", print_output=False)
+    if not ok:
+        return False, f"bootstrap 失败: {(err or out)[-300:]}"
+    code, out, err = ssh.exec_cmd(
+        _obclient(config, f"ALTER USER root IDENTIFIED BY '{config['root_pass']}'", use_pass=False),
+        print_output=False, timeout=300)
+    if code != 0:
+        return False, f"root@sys 改密失败: {(err or out)[-300:]}"
+    ok, msg = common.install_systemd_unit(ssh, KEY, _unit_manual(config))
+    if not ok:
+        return False, f"systemd 包装失败: {msg}"
+    return True, ""
+
+
 def deploy_one(config, host=None):
-    """单台部署（obd 单机集群）。"""
+    """单台部署（rhel obd 单机集群；debian 手动 observer）。"""
     ctx = context.get_current()
     ip = host or config["master_ip"]
     bp = config["prefix"]
@@ -276,6 +422,8 @@ def deploy_one(config, host=None):
     if ssh is None:
         return _fail(f"{ip} SSH 连接失败")
     try:
+        config["_FAMILY"] = common.os_family.detect(ssh)["family"]
+        manual = _uses_manual_observer(config["_FAMILY"])
         ctx.stage("deps", "安装依赖与系统准入", 0)
         ok, msg = common.firewall_open(ssh, [config["port"], config["rpc_port"]])
         if not ok:
@@ -288,46 +436,51 @@ def deploy_one(config, host=None):
             if not ok:
                 return _fail("离线依赖不完整（mysqldump 校验失败）")
         else:
-            ok, msg = common.install_deps(ssh, DEPS)
+            ok, msg = common.install_deps(ssh, DEPS + (" rpm2cpio" if manual else ""))
             if not ok:
                 return _fail(f"依赖安装失败: {msg}")
         ok, msg = _system_tuning(ssh)
         if not ok:
             return _fail(msg)
 
-        ctx.stage("pkg", "安装 obd/obclient 与本地镜像", 0)
+        ctx.stage("pkg", "安装 observer（rpm 解包）" if manual else "安装 obd/obclient 与本地镜像", 0)
         ok, msg = _install_pkg(ssh, config)
         if not ok:
             return _fail(msg)
 
-        ctx.stage("conf", "写入 obd 部署配置", 0)
-        content = config["CONF_OVERRIDES"].get("oceanbase_yaml") or render_yaml(config, ip)
-        ok, msg = common.write_remote_file(ssh, config["yaml_path"], content, eof="OBYAMLEOF")
-        if not ok:
-            return _fail(f"写入 yaml 失败: {msg}")
-        ok, msg = common.run_cmds(ssh, [
-            f"mkdir -p {bp}",
-            f"chown -R {RUN_USER}:{RUN_USER} {bp}",
-        ])
-        if not ok:
-            return _fail(f"目录授权失败: {msg}")
+        if manual:
+            ok, msg = _deploy_manual(ssh, config, ip)
+            if not ok:
+                return _fail(msg)
+        else:
+            ctx.stage("conf", "写入 obd 部署配置", 0)
+            content = config["CONF_OVERRIDES"].get("oceanbase_yaml") or render_yaml(config, ip)
+            ok, msg = common.write_remote_file(ssh, config["yaml_path"], content, eof="OBYAMLEOF")
+            if not ok:
+                return _fail(f"写入 yaml 失败: {msg}")
+            ok, msg = common.run_cmds(ssh, [
+                f"mkdir -p {bp}",
+                f"chown -R {RUN_USER}:{RUN_USER} {bp}",
+            ])
+            if not ok:
+                return _fail(f"目录授权失败: {msg}")
 
-        ctx.stage("deploy", "obd cluster deploy", 0)
-        code, out, err = ssh.exec_cmd(
-            f"obd cluster deploy {CLUSTER_NAME} -c {config['yaml_path']} 2>&1 | tail -15",
-            print_output=True, timeout=1200)
-        if code != 0 or "deployed" not in out:
-            return _fail(f"obd deploy 失败: {(out or err)[-400:]}")
+            ctx.stage("deploy", "obd cluster deploy", 0)
+            code, out, err = ssh.exec_cmd(
+                f"obd cluster deploy {CLUSTER_NAME} -c {config['yaml_path']} 2>&1 | tail -15",
+                print_output=True, timeout=1200)
+            if code != 0 or "deployed" not in out:
+                return _fail(f"obd deploy 失败: {(out or err)[-400:]}")
 
-        ctx.stage("start", "obd cluster start（bootstrap）", 0)
-        code, out, err = ssh.exec_cmd(
-            f"obd cluster start {CLUSTER_NAME} 2>&1 | tail -15",
-            print_output=True, timeout=1800)
-        if code != 0 or "running" not in out:
-            return _fail(f"obd start 失败: {(out or err)[-400:]}")
-        ok, msg = common.install_systemd_unit(ssh, KEY, _unit(config))
-        if not ok:
-            return _fail(f"systemd 包装失败: {msg}")
+            ctx.stage("start", "obd cluster start（bootstrap）", 0)
+            code, out, err = ssh.exec_cmd(
+                f"obd cluster start {CLUSTER_NAME} 2>&1 | tail -15",
+                print_output=True, timeout=1800)
+            if code != 0 or "running" not in out:
+                return _fail(f"obd start 失败: {(out or err)[-400:]}")
+            ok, msg = common.install_systemd_unit(ssh, KEY, _unit(config))
+            if not ok:
+                return _fail(f"systemd 包装失败: {msg}")
 
         ctx.stage("verify", "验证服务与账号", 0)
         if not common.wait_port(ssh, config["port"], tries=60):
@@ -342,12 +495,20 @@ def deploy_one(config, host=None):
 
 
 def _verify_write_read(ssh, config):
-    """root@sys 建库建表写读 + version() 断言 OceanBase_CE。"""
+    """root@sys 建库建表写读 + version() 断言 OceanBase_CE。
+    bootstrap 刚完成时内部服务/租户可能尚未完备就绪，首查偶发 OB_TIMEOUT(4012)，
+    故带重试（真机确证）。"""
     sql = ("CREATE DATABASE IF NOT EXISTS dktest; USE dktest; "
            "CREATE TABLE IF NOT EXISTS t(v INT); INSERT INTO t VALUES(1); SELECT v FROM t;")
-    code, out, err = ssh.exec_cmd(_obclient(config, sql), print_output=False, timeout=300)
-    if code != 0 or "1" not in out:
-        return False, f"鉴权写读验证失败: {(err or out)[-300:]}"
+    last = ""
+    for _ in range(6):
+        code, out, err = ssh.exec_cmd(_obclient(config, sql), print_output=False, timeout=300)
+        if code == 0 and "1" in out:
+            break
+        last = (err or out)[-300:]
+        ssh.exec_cmd("sleep 10", print_output=False)
+    else:
+        return False, f"鉴权写读验证失败: {last}"
     code, out, err = ssh.exec_cmd(_obclient(config, "SELECT version();"), print_output=False)
     if code != 0 or "OceanBase_CE" not in out:
         return False, f"版本查询失败: {(err or out)[-300:]}"
@@ -391,6 +552,7 @@ def query_status(config):
                                  "detail": "SSH 连接失败", "uptime": ""})
             continue
         try:
+            config["_FAMILY"] = common.os_family.detect(ssh)["family"]
             _, active, _ = ssh.exec_cmd(f"systemctl is-active {KEY}", print_output=False)
             _, ver, _ = ssh.exec_cmd(_obclient(config, "SELECT version();"), print_output=False)
             _, up, _ = ssh.exec_cmd(
@@ -407,8 +569,9 @@ def query_status(config):
         ["SQL 端口", port], ["RPC 端口", config.get("rpc_port", 2882)],
         ["安装目录", bp], ["observer home", f"{bp}/observer"],
         ["数据目录", f"{bp}/data"], ["运行用户", RUN_USER],
-        ["集群名（obd）", CLUSTER_NAME],
-        ["日志清理", "oceanbase-log-clean.timer（保留 30 天 / 上限 5GB）"]]})
+        ["部署方式", "手动 observer（rpm 解包）" if _uses_manual_observer(config.get("_FAMILY"))
+         else f"obd 集群 {CLUSTER_NAME}"],
+        ["日志清理", f"oceanbase-log-clean.timer（{common.log_policy_text(config)}）"]]})
     return out
 
 
@@ -424,7 +587,7 @@ def teardown(config):
         ">/dev/null 2>&1 || true"
     )
     return {"units": [KEY],
-            "dirs": [bp, bundle_generic.remote_dir(KEY), "/tmp/oceanbase-*"],
+            "dirs": [bp, bundle_generic.remote_dir(KEY), "/tmp/oceanbase-*", "/home/admin/oceanbase"],
             "files": [],
             "users": [RUN_USER], "ports": [config.get("port") or 2881,
                                            config.get("rpc_port") or 2882],
@@ -435,25 +598,31 @@ _MIRROR_CACHE = {"ts": 0.0, "names": []}
 
 
 def _bundle_names(params):
-    """制包解析 5 个 rpm 名（filename/urls 各调用一次，5 分钟缓存避免重复列目录）。"""
+    """制包解析 rpm 名（rhel 5 件/debian 2 件；filename/urls 各调用一次，5 分钟缓存避免重复列目录）。"""
     ver = params.get("version") or DEFAULT_VERSION
     now = time.time()
     if now - _MIRROR_CACHE["ts"] > 300 or not _MIRROR_CACHE["names"]:
         _MIRROR_CACHE["names"] = list_mirror()
         _MIRROR_CACHE["ts"] = now
-    return {k: resolve_rpm(_MIRROR_CACHE["names"], k, ver) for k in RPM_PATTERNS}
+    keys = (("oceanbase-ce", "oceanbase-ce-libs") if _uses_manual_observer(params.get("_family"))
+            else tuple(RPM_PATTERNS))
+    return {k: resolve_rpm(_MIRROR_CACHE["names"], k, ver) for k in keys}
+
+
+def _bundle_downloads(p):
+    return [{
+        "key": k, "label": f"获取 {k} rpm", "local_param": f"package_{k}",
+        "filename": lambda pp, k=k: _bundle_names(pp)[k],
+        "urls": lambda pp, k=k: [MIRROR_BASE + _bundle_names(pp)[k]],
+    } for k in _bundle_names(p)]
 
 
 BUNDLE = {
     "component": KEY,
-    "downloads": [{
-        "key": k, "label": f"获取 {k} rpm", "local_param": f"package_{k}",
-        "filename": lambda p, k=k: _bundle_names(p)[k],
-        "urls": lambda p, k=k: [MIRROR_BASE + _bundle_names(p)[k]],
-    } for k in RPM_PATTERNS],
-    "rpms": DEPS,
+    "downloads": _bundle_downloads,
+    "rpms": DEPS + " rpm2cpio",
     "manifest": lambda p: {"oceanbase_version": p.get("version") or DEFAULT_VERSION},
-    "name": lambda p, el: (f"oceanbase-offline-{p.get('version') or DEFAULT_VERSION}-el{el}-"
+    "name": lambda p, el: (f"oceanbase-offline-{p.get('version') or DEFAULT_VERSION}-{el}-"
                            f"{datetime.now().strftime('%Y%m%d')}.tar.gz"),
 }
 
@@ -476,7 +645,11 @@ SPEC = {
     "teardown": teardown,
     "log_dirs": lambda c: [c.get("home_path", "/opt/oceanbase/observer") + "/log"],
     "offline_prepare": lambda config, ctx: bundle_generic.prepare_hosts(
-        config, ctx, KEY, "command -v mysqldump >/dev/null 2>&1"),
+        config, ctx, KEY,
+        ("command -v mysqldump >/dev/null 2>&1 && command -v rpm2cpio >/dev/null 2>&1 "
+         "&& command -v cpio >/dev/null 2>&1")
+        if _uses_manual_observer(common.first_host_family(config))
+        else "command -v mysqldump >/dev/null 2>&1"),
 }
 
 

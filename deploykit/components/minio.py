@@ -226,11 +226,12 @@ def _install_bin(ssh, config):
         ok, msg = common.run_cmds(ssh, [f"chmod 755 {config['bin_path']}", elf_check])
         return ok, msg or "本地文件不是有效 minio ELF 二进制"
     urls = [config["url"]] if config.get("url") else default_urls(config["version"])
+    # 经 common.download 走控制端缓存；临时文件名按版本稳定，多源回退也能命中
+    tmp = f"/tmp/minio.linux-amd64.{config['version']}"
     for u in urls:
         context.check_cancel()
-        if common.run_cmds(ssh, [f"curl -fSL --connect-timeout 15 --retry 2 -o {config['bin_path']} {u}",
-                                 f"test -s {config['bin_path']}",
-                                 f"chmod 755 {config['bin_path']}", elf_check], timeout=1800)[0]:
+        if common.download(ssh, u, tmp)[0] and common.run_cmds(
+                ssh, [f"install -m 755 {tmp} {config['bin_path']}", elf_check])[0]:
             return True, ""
     return False, "minio 二进制下载失败（所有源不可达或内容非法），可填写本地包或下载地址覆盖"
 
@@ -485,7 +486,7 @@ BUNDLE = {
     }],
     "rpms": "curl tar",
     "manifest": lambda p: {"minio_version": p.get("version") or DEFAULT_VERSION},
-    "name": lambda p, el: (f"minio-offline-{p.get('version') or DEFAULT_VERSION}-el{el}-"
+    "name": lambda p, el: (f"minio-offline-{p.get('version') or DEFAULT_VERSION}-{el}-"
                            f"{datetime.now().strftime('%Y%m%d')}.tar.gz"),
 }
 

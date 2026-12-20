@@ -389,7 +389,7 @@ BUNDLE = {
     ],
     "rpms": DEPS,
     "manifest": lambda p: {"qdrant_version": p.get("version") or DEFAULT_VERSION},
-    "name": lambda p, el: (f"qdrant-offline-{p.get('version') or DEFAULT_VERSION}-el{el}-"
+    "name": lambda p, el: (f"qdrant-offline-{p.get('version') or DEFAULT_VERSION}-{el}-"
                            f"{datetime.now().strftime('%Y%m%d')}.tar.gz"),
 }
 

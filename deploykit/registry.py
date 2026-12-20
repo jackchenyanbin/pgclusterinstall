@@ -28,6 +28,50 @@ _SPECS = {}
 # 模式元数据中可序列化给前端的字段（其余为服务端 callable）
 _MODE_UI_FIELDS = ("label", "desc", "hosts", "role", "hint", "node_name", "add_label")
 
+# 各组件模式基准预计耗时（分钟，在线、最小机器数）：编译类含下载/编译，
+# 二进制类仅下载/解压；集群模式按逐机串行编排估。机器数放大/离线打折见 estimate_minutes
+ETA_MINUTES = {
+    "pg": {"single": 8, "master_slave": 15, "ha": 20},
+    "nginx": {"single": 5},
+    "redis": {"single": 5, "master_slave": 10},
+    "minio": {"single": 3, "distributed": 8},
+    "mysql": {"single": 8, "master_slave": 15, "mgr": 20},
+    "kafka": {"single": 5, "cluster": 10},
+    "nacos": {"single": 4, "cluster": 8},
+    "jdk": {"single": 2},
+    "mongodb": {"single": 5, "replica": 10},
+    "elasticsearch": {"single": 5, "cluster": 10},
+    "mariadb": {"single": 6, "galeram": 12},
+    "opengauss": {"single": 10},
+    "oceanbase": {"single": 15},
+    "neo4j": {"single": 5},
+    "chroma": {"single": 4},
+    "qdrant": {"single": 3},
+    "kubernetes": {"kubeadm": 15, "kubeadm_ha": 25},
+    "clickhouse": {"single": 5, "cluster": 10},
+    "rocketmq": {"single": 5, "cluster": 10},
+    "systune": {"tune": 2, "rollback": 1},
+}
+# 制包/卸载任务与未声明模式的兼底估算
+ETA_FALLBACK = {"bundle": 15, "teardown": 5}
+
+
+def estimate_minutes(component, mode, hosts=1, offline=False):
+    """预计耗时（分钟）：基准按机器数线性放大（首台全量 + 其余增量），离线免下载打 6 折。
+
+    与前端向导确认步同一公式；hosts 传目标机台数（不足最小台数按最小台数计）。
+    """
+    spec = _SPECS.get(component) or {}
+    mv = (spec.get("modes") or {}).get(mode) or {}
+    base = mv.get("eta_minutes") or ETA_MINUTES.get(component, {}).get(mode) \
+        or ETA_FALLBACK.get(mode, 10)
+    min_h = max(1, int((mv.get("hosts") or {}).get("min", 1)))
+    n = max(min_h, int(hosts or min_h))
+    est = base * (0.4 + 0.6 * n / min_h)
+    if offline:
+        est *= 0.6
+    return max(1, round(est))
+
 
 def register(spec):
     key = spec["key"]
@@ -35,6 +79,10 @@ def register(spec):
         if _SPECS[key] is spec:   # 同一 spec 重复注册（模块重导入）幂等跳过
             return
         raise ValueError(f"组件重复注册: {key}")
+    # 声明了日志目录的组件统一注入日志保留策略字段（默认 7 天/1024MB，可自定义）
+    if spec.get("log_dirs"):
+        from .common import with_log_policy
+        spec["form"] = with_log_policy(spec.get("form", []))
     _SPECS[key] = spec
 
 
@@ -53,6 +101,8 @@ def serialize():
         modes = {}
         for mk, mv in spec["modes"].items():
             modes[mk] = {k: mv[k] for k in _MODE_UI_FIELDS if k in mv}
+            modes[mk]["eta_minutes"] = mv.get("eta_minutes") \
+                or ETA_MINUTES.get(spec["key"], {}).get(mk, 10)
         out.append({"key": spec["key"], "name": spec["name"],
                     "badge": spec.get("badge", spec["key"][:2].upper()),
                     "desc": spec.get("desc", ""),

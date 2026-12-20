@@ -7,6 +7,8 @@ Rocky 10 探测结论（详见设计文档 §2）：
 - docker.io 不可达；ghcr blob CDN 实测仅 ~27KB/s：flannel/kube-vip 镜像优先走
   ghcr.m.daocloud.io 代理拉取后 tag 回 ghcr.io 原名（实测 28MB/146s），失败回退直连
 - 核心镜像走 registry.aliyuncs.com/google_containers；kubeadm/containerd rpm 走 Ali 镜像源
+- Ubuntu 系：kubeadm/kubelet/kubectl 走 Ali kubernetes-new deb 源（与 rpm 同源同版本），
+  containerd/runc 用发行版 apt 包（2.x CRI v1 兼容 kubelet 1.30）；依赖包名经 os_family 映射
 - swap 需关闭（fstab 备份，卸载恢复）；kubeadm reset 必须先于目录删除（teardown pre_cmd）
 """
 import os
@@ -29,6 +31,8 @@ CRI_SOCK = "unix:///run/containerd/containerd.sock"
 FLANNEL_MANIFEST_URL = (f"https://raw.githubusercontent.com/flannel-io/flannel/"
                         f"{FLANNEL_VERSION}/Documentation/kube-flannel.yml")
 REPO_FILE = "/etc/yum.repos.d/dk-kubernetes.repo"
+APT_LIST_FILE = "/etc/apt/sources.list.d/dk-kubernetes.list"
+ZYPP_REPO_FILE = "/etc/zypp/repos.d/dk-kubernetes.repo"
 TOOL_CHECK = ("kubeadm version && kubelet --version && "
               "kubectl version --client && containerd --version")
 
@@ -90,6 +94,23 @@ baseurl=https://mirrors.aliyun.com/docker-ce/linux/centos/$releasever/$basearch/
 enabled=1
 gpgcheck=0
 """
+
+
+def render_apt_source(config):
+    """Ali deb 源（kubernetes-new 与 rpm 同源同版本，平铺仓库 trusted 免签名）。"""
+    minor = "v" + ".".join(str(config.get("version") or K8S_VERSION).split(".")[:2])
+    return f"deb [trusted=yes] https://mirrors.aliyun.com/kubernetes-new/core/stable/{minor}/deb/ /\n"
+
+
+def render_zypper_repo(config):
+    """openSUSE zypper 源文件（Ali kubernetes-new rpm 源本身即 OBS rpm-md 仓库，
+    zypper 兼容；repomd.xml 未带 zypper 信任的签名，故 gpgcheck=0，与 rhel gpgcheck=0 同口径）。
+    containerd 走发行版 OSS 包（Tumbleweed 2.4.3，config version 3），不引 docker-ce el 源。"""
+    minor = "v" + ".".join(str(config.get("version") or K8S_VERSION).split(".")[:2])
+    return ("[dk-kubernetes]\n"
+            "name=Kubernetes (aliyun mirror)\n"
+            f"baseurl=https://mirrors.aliyun.com/kubernetes-new/core/stable/{minor}/rpm/\n"
+            "enabled=1\nautorefresh=1\ntype=rpm-md\ngpgcheck=0\n")
 
 
 def build_config(mode, params):
@@ -161,8 +182,8 @@ def render_kubeadm_config(config, node_ip, node_idx=1):
 def _containerd_validator(content):
     if "SystemdCgroup = true" not in content:
         return False, "containerd 配置须含 SystemdCgroup = true"
-    if "sandbox_image" not in content:
-        return False, "containerd 配置须含 sandbox_image"
+    if "sandbox_image" not in content and "sandbox =" not in content:
+        return False, "containerd 配置须钉 sandbox 镜像（1.x sandbox_image / 2.x pinned_images.sandbox）"
     return True, ""
 
 
@@ -172,9 +193,12 @@ CONF_RULES = {
 }
 
 CONTAINERD_PREVIEW = (
-    "# containerd config.toml 由目标机 `containerd config default` 生成后修改两处：\n"
+    "# containerd config.toml 由目标机 `containerd config default` 生成后修改：\n"
     "SystemdCgroup = true\n"
-    f'sandbox_image = "{IMAGE_REPO}/pause:3.9"\n')
+    "# containerd 1.x（RHEL containerd.io）：\n"
+    f'sandbox_image = "{IMAGE_REPO}/pause:3.9"\n'
+    "# containerd 2.x（Ubuntu apt，version 3 配置）在 pinned_images 段：\n"
+    f"sandbox = '{IMAGE_REPO}/pause:3.9'\n")
 
 
 def preview(config, mode):
@@ -190,16 +214,25 @@ def preview(config, mode):
 
 
 def _containerd_setup(ssh, config):
-    """containerd 配置：override 整文件生效，否则 default + 两处 sed。"""
+    """containerd 配置：override 整文件生效，否则 default + sed 钉 cgroup/sandbox。
+
+    sandbox 镜像键随版本异：containerd 1.x 为 sandbox_image = "..."；
+    2.x（Ubuntu apt，version 3 配置）移到 pinned_images 段下 sandbox = '...'。
+    两种都 sed，末尾 grep 闸门确保真钉住——否则 kubelet 拉内置
+    registry.k8s.io/pause 被墙，静态 Pod 全卡 ContainerCreating（真机确证）。
+    """
     override = config["CONF_OVERRIDES"].get("containerd_conf")
     if override:
         return common.write_remote_file(ssh, "/etc/containerd/config.toml", override)
+    pause = f"{IMAGE_REPO}/pause:3.9"
     return common.run_cmds(ssh, [
         "mkdir -p /etc/containerd",
         "containerd config default > /etc/containerd/config.toml",
         "sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml",
-        f"sed -i 's#sandbox_image = .*#sandbox_image = \"{IMAGE_REPO}/pause:3.9\"#' /etc/containerd/config.toml",
+        f"sed -i 's#sandbox_image = .*#sandbox_image = \"{pause}\"#' /etc/containerd/config.toml",
+        f"sed -i \"s#sandbox = 'registry.k8s.io/pause:.*'#sandbox = '{pause}'#\" /etc/containerd/config.toml",
         "grep -q 'SystemdCgroup = true' /etc/containerd/config.toml",
+        f"grep -q '{pause}' /etc/containerd/config.toml",
     ])
 
 
@@ -230,23 +263,68 @@ def _system_prep(ssh, config):
     ])
     if not ok:
         return False, msg
+    family = common.os_family.detect(ssh)["family"]
+    config["_FAMILY"] = family
     if not config.get("_OFFLINE"):
-        ok, msg = common.write_remote_file(ssh, REPO_FILE, render_repo(config))
-        if not ok:
-            return False, msg
-        ok, msg = common.install_deps(ssh, DEPS)
-        if not ok:
-            return False, msg
-        ver = config["version"]
-        ok, msg = common.run_cmds(
-            ssh, [f"dnf install -y kubeadm-{ver} kubelet-{ver} kubectl-{ver} "
-                  f"containerd.io-{CONTAINERD_VERSION}"], timeout=900)
-        if not ok:
-            return False, msg
+        if family == "debian":
+            ok, msg = common.write_remote_file(ssh, APT_LIST_FILE, render_apt_source(config))
+            if not ok:
+                return False, msg
+            ok, msg = common.install_deps(ssh, DEPS + " ebtables")
+            if not ok:
+                return False, msg
+            ver = config["version"]
+            # kubeadm deb 依赖 cri-tools/kubernetes-cni 由 apt 自动解析；containerd 用发行版包
+            ok, msg = common.run_cmds(
+                ssh, [f"DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades "
+                      f"kubeadm={ver}-* kubelet={ver}-* kubectl={ver}-* containerd runc"], timeout=900)
+            if not ok:
+                return False, msg
+        elif family == "suse":
+            # openSUSE：zypper 读 /etc/zypp/repos.d/*.repo（gpgcheck=0 免签名，Ali 源即 OBS rpm-md）；
+            # kubeadm/kubelet/kubectl 版本由 v1.30 源 URL 限定（zypper 裸名取该 minor）；
+            # containerd 用 OSS 发行版包（无 containerd.io/dnf），ctr CLI 属独立 containerd-ctr 包
+            # （openSUSE 将 ctr 从 containerd 包拆分，缺它则镜像 pull/tag/mount 与 kube-vip manifest 不可用），
+            # cri-tools/kubernetes-cni/runc 随 kubeadm/containerd 依赖解析
+            ok, msg = common.write_remote_file(ssh, ZYPP_REPO_FILE, render_zypper_repo(config))
+            if not ok:
+                return False, msg
+            ok, msg = common.run_cmds(ssh, ["zypper --non-interactive refresh"], timeout=300)
+            ok, msg = common.install_deps(ssh, DEPS)
+            if not ok:
+                return False, msg
+            ok, msg = common.run_cmds(
+                ssh, ["zypper --non-interactive install -y kubeadm kubelet kubectl containerd containerd-ctr"],
+                timeout=900)
+            if not ok:
+                return False, msg
+        else:
+            ok, msg = common.write_remote_file(ssh, REPO_FILE, render_repo(config))
+            if not ok:
+                return False, msg
+            ok, msg = common.install_deps(ssh, DEPS)
+            if not ok:
+                return False, msg
+            ver = config["version"]
+            ok, msg = common.run_cmds(
+                ssh, [f"dnf install -y kubeadm-{ver} kubelet-{ver} kubectl-{ver} "
+                      f"containerd.io-{CONTAINERD_VERSION}"], timeout=900)
+            if not ok:
+                return False, msg
+    # openSUSE：ctr CLI 属独立 containerd-ctr 包且命名为 /usr/sbin/containerd-ctr（非 ctr），
+    # root PATH 不含 /usr/local/bin，软链到 PATH 内 /usr/bin/ctr。在线/离线均建链（离
+    # 线由 prepare_hosts 装 rpms 后到此，containerd-ctr 已在），否则 ctr images import/pull 不可用
+    if family == "suse":
+        if not common.run_cmds(
+            ssh, ["ln -sf /usr/sbin/containerd-ctr /usr/bin/ctr",
+                  "command -v ctr && command -v containerd && command -v kubeadm && command -v kubelet"])[0]:
+            return False, "openSUSE containerd/kubeadm/ctr 工具链校验失败"
     ok, msg = _containerd_setup(ssh, config)
     if not ok:
         return False, msg
-    return common.run_cmds(ssh, ["systemctl enable --now containerd", "systemctl enable kubelet"])
+    # 配置变更后必须 restart：apt 装包即拉起 containerd，enable --now 不会重载配置
+    return common.run_cmds(ssh, ["systemctl enable containerd", "systemctl restart containerd",
+                                 "systemctl enable kubelet"])
 
 
 def _pull_image(ssh, ref, timeout=600):
@@ -289,18 +367,43 @@ def _ensure_images(ssh, config):
     return True, ""
 
 
+def _wait_api_ready(ssh, tries=36, interval=5):
+    """init 后等 API /readyz 就绪（静态 Pod 拉起需时，直接 apply 会 connection refused）。"""
+    for _ in range(tries):
+        context.check_cancel()
+        code, out, _ = ssh.exec_cmd("kubectl get --raw /readyz 2>/dev/null", print_output=False)
+        if code == 0 and "ok" in (out or ""):
+            return True, ""
+        ssh.exec_cmd(f"sleep {interval}", print_output=False)
+    _, diag, _ = ssh.exec_cmd(
+        "crictl pods 2>/dev/null | head -8; "
+        "journalctl -u kubelet --no-pager -n 15 2>/dev/null | tail -15", print_output=False)
+    return False, f"API 180s 未就绪: {(diag or '')[-400:]}"
+
+
 def _apply_flannel(ssh, config):
-    """控制端取 flannel manifest（失败回退目标机 curl），改写镜像源与 Network 后 apply。
+    """取 flannel manifest（离线读包内文件，在线控制端 probe 失败回退目标机 curl），
+    改写镜像源与 Network 后 apply。
 
     docker.io/flannel/ 前缀整体改 ghcr.io/flannel-io/（含 flannel-cni-plugin 初始化容器，
-    探测已实证 ghcr 直连可用而 docker.io 不可达）。
+    探测已实证 ghcr 直连可用而 docker.io 不可达）。离线包已收入 manifest，
+    部署时不再依赖 raw.githubusercontent 在线可达（真机确证离线拉取失败）。
     """
-    st, body = common.probe_http(config["flannel_url"], timeout=30)
-    if st != 200 or not body.strip():
-        code, body, _ = ssh.exec_cmd(f"curl -fsSL --max-time 60 {config['flannel_url']}",
-                                     print_output=False)
+    ok, msg = _wait_api_ready(ssh)
+    if not ok:
+        return False, msg
+    offline_yml = (config.get("_OFFLINE_FILES") or {}).get("flannel")
+    if config.get("_OFFLINE") and offline_yml:
+        code, body, _ = ssh.exec_cmd(f"cat {offline_yml}", print_output=False)
         if code != 0 or not (body or "").strip():
-            return False, f"flannel manifest 下载失败: {config['flannel_url']}"
+            return False, "离线包 flannel manifest 读取失败"
+    else:
+        st, body = common.probe_http(config["flannel_url"], timeout=30)
+        if st != 200 or not body.strip():
+            code, body, _ = ssh.exec_cmd(f"curl -fsSL --max-time 60 {config['flannel_url']}",
+                                         print_output=False)
+            if code != 0 or not (body or "").strip():
+                return False, f"flannel manifest 下载失败: {config['flannel_url']}"
     body = body.replace("docker.io/flannel/", "ghcr.io/flannel-io/")
     body = body.replace('"Network": "10.244.0.0/16"', f'"Network": "{config["pod_subnet"]}"')
     ok, msg = common.write_remote_file(ssh, "/tmp/dk-k8s-flannel.yml", body, eof="DKFLANNEL")
@@ -317,8 +420,21 @@ def _parse_join(text):
     return (m.group(0) if m else ""), (c.group(1) if c else "")
 
 
+def _preflight_ignore(config, family=None):
+    """构造 kubeadm init/join --ignore-preflight-errors 参数。
+
+    openSUSE Tumbleweed 等新内核（cgroup v2、CONFIG_CGROUP_{CPUACCT,DEVICE,FREEZER} 已
+    上游更名/移除）会让 kubeadm 1.30 SystemVerification 误报致命，但控制器实际可用；
+    仅对 suse 豁免 SystemVerification（与 rhel 无 ebtables 同理“如实记录”），不影响其他家族。
+    """
+    fam = family or config.get("_FAMILY")
+    return f" --ignore-preflight-errors={','.join(['SystemVerification'] if fam == 'suse' else [])}" \
+        if fam == "suse" else ""
+
+
 def _kubeadm_init(ssh, config, node_ip, idx):
-    """首 master init；返回 (ok, msg, join命令, certificate-key)。EL10 无 ebtables 时豁免重试。"""
+    """首 master init；返回 (ok, msg, join命令, certificate-key)。EL10 无 ebtables / openSUSE
+    cgroup v2 新内核 SystemVerification 误报时豁免重试（如实记录）。"""
     ok, msg = common.run_cmds(ssh, ["mkdir -p /etc/kubernetes"])
     if not ok:
         return False, msg, "", ""
@@ -326,17 +442,24 @@ def _kubeadm_init(ssh, config, node_ip, idx):
                                      render_kubeadm_config(config, node_ip, idx))
     if not ok:
         return False, msg, "", ""
-    cmd = "kubeadm init --config /etc/kubernetes/kubeadm.yaml --upload-certs"
+    base = "kubeadm init --config /etc/kubernetes/kubeadm.yaml --upload-certs"
+    ign = _preflight_ignore(config)
+    cmd = base + ign
     code, out, err = ssh.exec_cmd(cmd + " 2>&1", print_output=False, timeout=900)
     text = out or err or ""
     if code != 0 and "ebtables" in text:
-        context.get_current().log("EL10 无 ebtables，preflight 豁免重试（如实记录）", level="warn")
+        context.get_current().log("无 ebtables，preflight 豁免重试（如实记录）", level="warn")
+        eb = ",FileExisting--ebtables" if "FileExisting--ebtables" not in ign else ""
         code, out, err = ssh.exec_cmd(
-            cmd + " --ignore-preflight-errors=FileExisting--ebtables 2>&1",
+            base + ign + eb + " 2>&1",
             print_output=False, timeout=900)
         text = out or err or ""
     if code != 0:
-        return False, text[-500:], "", ""
+        # wait-control-plane 超时等失败：附静态 Pod/kubelet 现场，否则卸载后无从定位
+        _, diag, _ = ssh.exec_cmd(
+            "crictl ps -a 2>/dev/null | head -10; "
+            "journalctl -u kubelet --no-pager -n 20 2>/dev/null | tail -20", print_output=False)
+        return False, (text[-400:] + " || 现场: " + (diag or "")[-500:]), "", ""
     join, cert_key = _parse_join(text)
     if not join:
         return False, "kubeadm init 成功但未解析到 join 命令", "", ""
@@ -379,11 +502,18 @@ def _wait_nodes_ready(ssh, expected, tries=60, interval=5):
 
 def _verify_cluster(ssh, config):
     """kube-system 全 Pod 健康 + 两个 pause 测试 Pod 钉不同节点 Running（CNI 跨节点分配实证）。"""
-    code, out, _ = ssh.exec_cmd("kubectl get pods -n kube-system --no-headers", print_output=False)
-    bad = [l for l in (out or "").splitlines()
-           if l.strip() and "Running" not in l and "Completed" not in l]
+    # join 后 coredns 等 Pod 需 CNI 分配/启动时间，立即检查会误报 ContainerCreating（真机确证）
+    bad = []
+    for _ in range(36):
+        context.check_cancel()
+        code, out, _ = ssh.exec_cmd("kubectl get pods -n kube-system --no-headers", print_output=False)
+        bad = [l for l in (out or "").splitlines()
+               if l.strip() and "Running" not in l and "Completed" not in l]
+        if code == 0 and not bad:
+            break
+        ssh.exec_cmd("sleep 5", print_output=False)
     if code != 0 or bad:
-        return False, "kube-system Pod 未全部就绪: " + "; ".join(bad)[:300]
+        return False, "kube-system Pod 180s 未全部就绪: " + "; ".join(bad)[:300]
     nodes = config["node_ips"]
     names = [f"node{i}" for i in range(1, len(nodes) + 1)]
     targets = names[1:3] if len(names) >= 3 else names[:1]
@@ -586,7 +716,7 @@ def deploy_kubeadm(config):
         ctx.emit("stage", key="hosts", label=f"({j}/{n}) {ip} join", percent=60 + round(j / n * 20))
         ctx.host_status(ip, "running")
         ssh = common.ssh_for(config, ip)
-        code, out, err = ssh.exec_cmd(join + f" --node-name node{j} 2>&1",
+        code, out, err = ssh.exec_cmd(join + f" --node-name node{j}" + _preflight_ignore(config) + " 2>&1",
                                       print_output=False, timeout=600)
         ssh.close()
         results[ip] = "ok" if code == 0 else "failed"
@@ -642,7 +772,7 @@ def deploy_kubeadm_ha(config):
         ctx.emit("stage", key="hosts", label=f"({j}/{n}) {ip} {label}",
                  percent=60 + round(j / n * 20))
         ctx.host_status(ip, "running")
-        cmd = join + f" --node-name node{j}" + (f" --control-plane --certificate-key {cert_key}" if is_master else "")
+        cmd = join + f" --node-name node{j}" + (f" --control-plane --certificate-key {cert_key}" if is_master else "") + _preflight_ignore(config)
         ssh = common.ssh_for(config, ip)
         code, out, err = ssh.exec_cmd(cmd + " 2>&1", print_output=False, timeout=600)
         if code == 0 and is_master and super_conf:
@@ -678,6 +808,7 @@ def query_status(config):
     out = {"component": "kubernetes", "mode": config.get("_MODE", "kubeadm"),
            "nodes": [], "sections": [], "pre": []}
     masters = config.get("master_ips") or (config.get("hosts") or [])[:1]
+    deb = False
     for ip in masters:
         ssh = common.ssh_for(config, ip)
         if ssh is None:
@@ -693,6 +824,8 @@ def query_status(config):
                                     print_output=False)
             _, act, _ = ssh.exec_cmd("systemctl is-active kubelet containerd | tr '\\n' ' '",
                                      print_output=False)
+            fam = common.os_family.detect(ssh)["family"]
+            deb = fam == "debian"
         finally:
             ssh.close()
         lines = [l for l in (nodes or "").splitlines() if l.strip()]
@@ -707,10 +840,11 @@ def query_status(config):
             out["pre"].append({"title": f"{ip} · kubectl get nodes", "text": nodes.strip()})
     kv = [["API 端口", config.get("api_port") or 6443],
           ["Pod 网段", config.get("pod_subnet") or "10.244.0.0/16"],
-          ["容器运行时", f"containerd.io {CONTAINERD_VERSION}"],
+          ["容器运行时", "containerd（Ubuntu apt）" if deb
+           else "containerd（zypper OSS）" if fam == "suse" else f"containerd.io {CONTAINERD_VERSION}"],
           ["CNI", f"flannel {FLANNEL_VERSION}"],
           ["etcd 快照", "dk-etcd-snapshot.timer（每日 03:20，保留 7 天）"],
-          ["日志清理", "kubernetes-log-clean.timer（保留 30 天 / 上限 5GB）"]]
+          ["日志清理", f"kubernetes-log-clean.timer（{common.log_policy_text(config)}）"]]
     if config.get("_MODE") == "kubeadm_ha":
         kv.insert(0, ["API VIP", f"{config.get('vip', '')}:{config.get('api_port') or 6443}（kube-vip）"])
     out["sections"].append({"title": "部署信息", "kv": kv})
@@ -730,15 +864,18 @@ def teardown(config):
         "units": ["kubelet", "containerd", "dk-etcd-snapshot"],
         "dirs": ["/etc/kubernetes", "/var/lib/etcd", "/var/lib/kubelet", "/var/lib/containerd",
                  "/var/lib/dockershim", "/etc/cni", "/var/lib/cni", "/run/flannel",
-                 "/var/lib/etcd-backup", "/root/.kube", rd, "/tmp/dk-k8s-*"],
+                 "/var/lib/etcd-backup", "/root/.kube", "/etc/containerd", rd, "/tmp/dk-k8s-*"],
         "ports": [port, 10250, 2379, 2380],
         "extra_cmd": (
             "systemctl stop dk-etcd-snapshot.timer >/dev/null 2>&1 || true; "
             "systemctl disable dk-etcd-snapshot.timer >/dev/null 2>&1 || true; "
             "rm -f /usr/lib/systemd/system/dk-etcd-snapshot.timer /etc/systemd/system/dk-etcd-snapshot.timer; "
             "dnf remove -y kubeadm kubelet kubectl cri-tools kubernetes-cni containerd.io >/dev/null 2>&1 || true; "
-            f"rm -f {REPO_FILE} /etc/modules-load.d/dk-k8s.conf /etc/sysctl.d/dk-k8s.conf "
-            "/usr/local/bin/etcdctl /usr/local/bin/dk-etcd-snapshot.sh /etc/fstab.bak; "
+            "apt-get purge -y kubeadm kubelet kubectl cri-tools kubernetes-cni containerd runc >/dev/null 2>&1 || true; "
+            "zypper --non-interactive remove -y kubeadm kubelet kubectl cri-tools kubernetes-cni containerd containerd-ctr >/dev/null 2>&1 || true; "
+            f"rm -f {REPO_FILE} {APT_LIST_FILE} {ZYPP_REPO_FILE} /etc/modules-load.d/dk-k8s.conf /etc/sysctl.d/dk-k8s.conf "
+            "/usr/local/bin/etcdctl /usr/local/bin/dk-etcd-snapshot.sh /usr/bin/ctr /etc/fstab.bak; "
+            "rm -rf /etc/systemd/system/kubelet.service.d; "
             "ip link del cni0 >/dev/null 2>&1 || true; ip link del flannel.1 >/dev/null 2>&1 || true; "
             + vip_cmd +
             "iptables -F >/dev/null 2>&1 || true; iptables -t nat -F >/dev/null 2>&1 || true; "
@@ -764,33 +901,59 @@ def _collect_images(helper, params, work, ctx):
                            port=int(helper.get("ssh_port") or 22))
     if not ssh.connect():
         raise RuntimeError(f"辅助机 {helper['ip']} SSH 连接失败")
+    # 非 root 辅助机由 SSHClient._sudo 透明提权（装包/ctr 导出需 root），不再外层重复包装
     remote = "/tmp/dkimg"
+    deb = params.get("_family") == "debian"
+    suse = params.get("_family") == "suse"
+    dep_tar = "debs.tar.gz" if deb else "rpms.tar.gz"
     try:
         ver = params.get("version") or K8S_VERSION
-        if not ssh.upload_file(os.path.join(work, "rpms.tar.gz"), f"{remote}/rpms.tar.gz"):
-            raise RuntimeError("辅助机上传 rpms 失败")
+        if not ssh.upload_file(os.path.join(work, dep_tar), f"{remote}/{dep_tar}"):
+            raise RuntimeError(f"辅助机上传 {dep_tar} 失败")
         cmds = [
-            f"tar -xzf {remote}/rpms.tar.gz -C {remote}",
+            f"tar -xzf {remote}/{dep_tar} -C {remote}",
         ]
         for c in cmds:
             code, out, err = ssh.exec_cmd(c, print_output=False, timeout=1800)
             if code != 0:
                 raise RuntimeError(f"辅助机镜像收集失败: {c[:80]} → {(err or out)[-300:]}")
-        # --alldeps 闭包含比系统已装版本旧的基础包，直接全装会冲突（实测）；
-        # 复用离线部署侧 NVR 过滤，无 python3-rpm 时兜底按包名剔除已安装 RPM
-        script = bundle_generic.FILTER_SCRIPT.replace("/soft/pg_offline/rpms", f"{remote}/rpms")
-        ok, msg = common.write_remote_file(ssh, f"{remote}/filter_rpms.py", script)
-        if not ok:
-            raise RuntimeError(f"辅助机写过滤脚本失败: {msg}")
-        code, _, _ = ssh.exec_cmd(f"python3 {remote}/filter_rpms.py", print_output=False, timeout=300)
-        if code != 0:
-            ssh.exec_cmd(
-                f"cd {remote}/rpms && for f in *.rpm; do "
-                f"n=$(rpm -qp --qf '%{{NAME}}' \"$f\" 2>/dev/null); "
-                f"rpm -q \"$n\" >/dev/null 2>&1 && rm -f \"$f\"; done",
-                print_output=False, timeout=600)
+        if deb:
+            # deb 版本过滤（与部署侧同语义），无 python3-apt 时兑底按包名剔除已装
+            script = bundle_generic.FILTER_SCRIPT_DEB.replace("/soft/pg_offline/debs", f"{remote}/debs")
+            ok, msg = common.write_remote_file(ssh, f"{remote}/filter_debs.py", script)
+            if not ok:
+                raise RuntimeError(f"辅助机写过滤脚本失败: {msg}")
+            code, _, _ = ssh.exec_cmd(f"python3 {remote}/filter_debs.py", print_output=False, timeout=300)
+            if code != 0:
+                ssh.exec_cmd(
+                    f"cd {remote}/debs && for f in *.deb; do "
+                    f"n=$(dpkg-deb -f \"$f\" Package 2>/dev/null); "
+                    f"dpkg -s \"$n\" >/dev/null 2>&1 && rm -f \"$f\"; done",
+                    print_output=False, timeout=600)
+            install = (f"cd {remote}/debs && DEBIAN_FRONTEND=noninteractive "
+                       f"apt-get install -y ./*.deb >/dev/null 2>&1 || true")
+        else:
+            # --alldeps 闭包含比系统已装版本旧的基础包，直接全装会冲突（实测）；
+            # 复用离线部署侧 NVR 过滤，无 python3-rpm 时兑底按包名剔除已安装 RPM
+            script = bundle_generic.FILTER_SCRIPT.replace("/soft/pg_offline/rpms", f"{remote}/rpms")
+            ok, msg = common.write_remote_file(ssh, f"{remote}/filter_rpms.py", script)
+            if not ok:
+                raise RuntimeError(f"辅助机写过滤脚本失败: {msg}")
+            code, _, _ = ssh.exec_cmd(f"python3 {remote}/filter_rpms.py", print_output=False, timeout=300)
+            if code != 0:
+                ssh.exec_cmd(
+                    f"cd {remote}/rpms && for f in *.rpm; do "
+                    f"n=$(rpm -qp --qf '%{{NAME}}' \"$f\" 2>/dev/null); "
+                    f"rpm -q \"$n\" >/dev/null 2>&1 && rm -f \"$f\"; done",
+                    print_output=False, timeout=600)
+            install = f"dnf install -y {remote}/rpms/*.rpm >/dev/null 2>&1 || true"
+            if suse:
+                # openSUSE：zypper 装本地 rpm（--no-gpg-checks 免签名）；ctr CLI 属 containerd-ctr
+                # 包且命名为 /usr/sbin/containerd-ctr，建 PATH 内软链供后续 ctr images pull/export
+                install = (f"zypper --non-interactive --no-gpg-checks install {remote}/rpms/*.rpm "
+                           f">/dev/null 2>&1 || true; ln -sf /usr/sbin/containerd-ctr /usr/bin/ctr")
         cmds = [
-            f"dnf install -y {remote}/rpms/*.rpm >/dev/null 2>&1 || true",
+            install,
             "command -v kubeadm && command -v containerd",
             # rpm 默认 config 禁用 CRI 插件，kubeadm pull 走 CRI API 会报 unknown service（实测）；
             # 与部署侧同口径生成 default config（CRI 启用）
@@ -816,35 +979,95 @@ def _collect_images(helper, params, work, ctx):
             code, out, err = ssh.exec_cmd(c, print_output=False, timeout=1800)
             if code != 0:
                 raise RuntimeError(f"辅助机镜像导出失败: {c[:80]} → {(err or out)[-300:]}")
+        # sftp.get 以登录账号读文件：镜像 tar 由 root(ctr) 导出，非 root 需先放开读权限
+        ssh.exec_cmd(f"chmod a+r {remote}/k8s-images.tar", print_output=False)
         dst = os.path.join(work, "k8s-images.tar")
         ssh.sftp.get(f"{remote}/k8s-images.tar", dst)
         ctx.log(f"镜像 tar 收集完成 ({os.path.getsize(dst) >> 20}MB)")
         return [("images", dst)]
     finally:
-        for c in ["systemctl stop containerd >/dev/null 2>&1 || true",
-                  "dnf remove -y kubeadm kubelet kubectl cri-tools kubernetes-cni containerd.io "
-                  ">/dev/null 2>&1 || true",
-                  "rm -f /etc/containerd/config.toml",
-                  f"rm -f {REPO_FILE}", f"rm -rf {remote}"]:
+        # purge/remove 不清镜像存储与配置目录，显式删除保证辅助机零残留
+        tail = ["rm -rf /etc/containerd /var/lib/containerd /run/containerd",
+                f"rm -rf {remote}"]
+        if deb:
+            cleanup = ["systemctl stop containerd >/dev/null 2>&1 || true",
+                       "apt-get purge -y kubeadm kubelet kubectl cri-tools kubernetes-cni containerd runc "
+                       ">/dev/null 2>&1 || true",
+                       f"rm -f {APT_LIST_FILE}"] + tail
+        elif suse:
+            cleanup = ["systemctl stop containerd >/dev/null 2>&1 || true",
+                       "zypper --non-interactive remove -y kubeadm kubelet kubectl cri-tools "
+                       "kubernetes-cni containerd containerd-ctr >/dev/null 2>&1 || true",
+                       f"rm -f {ZYPP_REPO_FILE} /usr/bin/ctr"] + tail
+        else:
+            cleanup = ["systemctl stop containerd >/dev/null 2>&1 || true",
+                       "dnf remove -y kubeadm kubelet kubectl cri-tools kubernetes-cni containerd.io "
+                       ">/dev/null 2>&1 || true",
+                       f"rm -f {REPO_FILE}"] + tail
+        for c in cleanup:
             ssh.exec_cmd(c, print_output=False, timeout=600)
         ssh.close()
 
 
-BUNDLE = {
-    "component": "kubernetes",
-    "downloads": [],
+def _bundle_rpms(p):
+    """debian 辅助机收 deb 闭包（k8s apt 源由 repo_setup 注入）；rhel 保持 NEVRA 锁版本。"""
+    fam = p.get("_family")
+    if fam == "debian":
+        return ("kubeadm kubelet kubectl cri-tools kubernetes-cni containerd runc "
+                "conntrack socat iproute2 ethtool iptables ebtables wget tar")
+    if fam == "suse":
+        # openSUSE：Ali kubernetes-new rpm 源（repo_setup 注入）供 kubeadm/kubelet/kubectl，
+        # containerd/containerd-ctr 走发行版 OSS 包（无 containerd.io、无 arch 后缀）；
+        # cri-tools/kubernetes-cni/runc 随 kubeadm/containerd 依赖 --download-only 递归闭包解析
+        return f"kubeadm kubelet kubectl containerd containerd-ctr {DEPS} wget tar"
     # k8s Ali 源无 arch 子层（四架构同仓），dnf download --resolve 会因异架构候选冲突失败，
     # 包名限定 .$(uname -m)（实测）；containerd.io 锁版本与部署侧一致（裸名会拉 2.x latest）
-    "rpms": (f"kubeadm.$(uname -m) kubelet.$(uname -m) kubectl.$(uname -m) "
-             f"containerd.io-{CONTAINERD_VERSION} {DEPS} wget tar"),
-    "repo_setup": lambda p: [
-        "cat > /etc/yum.repos.d/dk-kubernetes.repo << 'DKREPOEOF'\n"
-        + render_repo({"version": p.get("version") or K8S_VERSION}) + "\nDKREPOEOF"],
+    return (f"kubeadm.$(uname -m) kubelet.$(uname -m) kubectl.$(uname -m) "
+            f"containerd.io-{CONTAINERD_VERSION} {DEPS} wget tar")
+
+
+def _bundle_repo_setup(p):
+    fam = p.get("_family")
+    if fam == "debian":
+        return ["cat > /etc/apt/sources.list.d/dk-kubernetes.list << 'DKAPTEOF'\n"
+                + render_apt_source({"version": p.get("version") or K8S_VERSION}) + "DKAPTEOF",
+                "apt-get update >/dev/null 2>&1 || true"]
+    if fam == "suse":
+        # openSUSE：写 /etc/zypp/repos.d/*.repo（Ali kubernetes-new 源即 OBS rpm-md，gpgcheck=0），
+        # refresh 后 zypper install --download-only 才能解析到 kubeadm/kubelet/kubectl 闭包
+        return ["cat > " + ZYPP_REPO_FILE + " << 'DKZYPPEOF'\n"
+                + render_zypper_repo({"version": p.get("version") or K8S_VERSION}) + "DKZYPPEOF",
+                "zypper --non-interactive refresh >/dev/null 2>&1 || true"]
+    return ["cat > /etc/yum.repos.d/dk-kubernetes.repo << 'DKREPOEOF'\n"
+            + render_repo({"version": p.get("version") or K8S_VERSION}) + "\nDKREPOEOF"]
+
+
+def _bundle_downloads(p):
+    """flannel manifest 收入离线包（部署时不再依赖 raw.githubusercontent 在线可达）。
+
+    控制端多源下载：直连 + gh 代理镜像兑底（raw.github 国内时通时断，真机确证）。"""
+    url = p.get("url") or FLANNEL_MANIFEST_URL
+    mirrors = [url] + [m + url for m in
+                       ("https://ghproxy.net/", "https://gh-proxy.com/", "https://ghfast.top/")]
+    return [{"key": "flannel", "label": "获取 flannel manifest",
+             "local_param": "flannel_yml",
+             "filename": lambda pp: "kube-flannel.yml",
+             "urls": lambda pp: mirrors}]
+
+
+BUNDLE = {
+    "component": "kubernetes",
+    "downloads": _bundle_downloads,
+    "rpms": _bundle_rpms,
+    "repo_setup": _bundle_repo_setup,
+    "repo_cleanup": lambda p: ([f"rm -f {APT_LIST_FILE}"] if p.get("_family") == "debian"
+                               else [f"rm -f {ZYPP_REPO_FILE}"] if p.get("_family") == "suse"
+                               else [f"rm -f {REPO_FILE}"]),
     "extras": _collect_images,
     "manifest": lambda p: {"k8s_version": p.get("version") or K8S_VERSION,
                            "flannel_version": FLANNEL_VERSION,
                            "kubevip_version": KUBEVIP_VERSION},
-    "name": lambda p, el: (f"kubernetes-offline-{p.get('version') or K8S_VERSION}-el{el}-"
+    "name": lambda p, el: (f"kubernetes-offline-{p.get('version') or K8S_VERSION}-{el}-"
                            f"{datetime.now().strftime('%Y%m%d')}.tar.gz"),
 }
 

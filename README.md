@@ -114,7 +114,7 @@ docker run -d --name deploy-backup-platform -p 8765:8765 \
 - **部署后功能验证**：每组件内置真实功能校验（如 MySQL GTID 复制/MGR 跨节点写读、MariaDB Galera 跨节点同步读、Kafka 建题验副本、Nacos 跨节点配置读写、K8s 全节点 Ready + 跨节点测试 Pod + etcd 快照、ClickHouse keeper quorum + ReplicatedMergeTree 三副本跨节点同步读写、RocketMQ DLedger 选主 + 真实发送 1000 条 + 三副本 commitlog 偏移一致）
 - **安全默认值**：Redis requirepass / MinIO 账号密码 / MySQL root 密码表单必填；Nacos 强制开启鉴权并自动用表单密码初始化管理员 nacos（3.x 无默认密码）
 - **外接数据库免 SSH**：Nacos 外接 MySQL/PG 只需地址/账号/密码，控制端直连自动建库导官方 schema（填了库主机 SSH 密码则经 SSH 执行）；表单内置「测试连接」按钮预检连通性
-- **一键卸载零残留**：停服务 → 删 unit/目录/专用用户 → 残留检查；每组件自动安装日志清理定时器（保留 30 天 / 上限 5GB）
+- **一键卸载零残留**：停服务 → 删 unit/目录/专用用户 → 残留检查；每组件自动安装日志清理定时器（默认保留 7 天 / 上限 1024MB，安装页可自定义）
 - **任务历史分页**：部署/制作/卸载任务全量入库，分页查询；所有列表每页条数可调（10/20/30/40/50/100），表格宽度不足时横向滑动不错位
 
 > 目标机要求：RPM 系发行版（实测 Rocky Linux 10.x），root SSH 可达；组件细节见 `deploykit/components/` 各模块。

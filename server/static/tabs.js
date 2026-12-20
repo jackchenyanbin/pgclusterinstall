@@ -40,7 +40,7 @@
 
   function validKey(key) {
     return typeof key === "string" &&
-      (/^(wizard|status|teardown|history|bundle)$/.test(key) ||
+      (/^(wizard|status|teardown|history|bundle|tune)$/.test(key) ||
        /^progress:[A-Za-z0-9_-]+$/.test(key));
   }
   function syncOpened() {

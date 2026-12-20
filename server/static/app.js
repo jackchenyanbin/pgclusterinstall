@@ -4,7 +4,18 @@ const { createApp, ref, reactive, computed, watch, nextTick, onMounted, onUnmoun
 // 进度/历史/状态共用的状态文案（进度页签组件与主模板共享）
 const statusText = (s) => ({ running: "执行中", success: "成功", failed: "失败", cancelled: "已取消" }[s] || s);
 const hostStatusText = (s) => ({ pending: "等待", running: "执行中", ok: "完成", failed: "失败" }[s] || s);
-const kindText = (k) => ({ deploy: "部署", teardown: "卸载", bundle: "离线包" }[k] || k);
+const kindText = (k) => ({ deploy: "部署", teardown: "卸载", bundle: "离线包", tune: "系统调优" }[k] || k);
+// 预计耗时/完成时刻展示共用工具（进度页签）
+const parseTs = (s) => { const t = new Date(String(s || "").replace(" ", "T")).getTime(); return isNaN(t) ? 0 : t; };
+const fmtDur = (ms) => {
+  const m = Math.round(ms / 60000);
+  if (m < 1) return "不足 1 分钟";
+  if (m < 60) return `${m} 分钟`;
+  return `${Math.floor(m / 60)} 小时 ${m % 60} 分钟`;
+};
+const hmOf = (t) => { const d = new Date(t); return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0"); };
+const nowStr = () => { const d = new Date(); const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; };
 // 进度页签组件实例注册表：页签适配层刷新的入口（taskId → {refresh}）
 const PROGRESS_VIEWS = {};
 
@@ -46,6 +57,7 @@ const app = createApp({
       { key: "teardown", name: "卸载清理", icon: "&#9003;" },
       { key: "history", name: "历史任务", icon: "&#8801;" },
       { key: "bundle", name: "离线包制作", icon: "&#11015;" },
+      { key: "tune", name: "系统调优", icon: "&#9881;" },
     ];
 
     // ---------------- 向导（组件/模式/表单均由 meta.components 驱动） ----------------
@@ -66,9 +78,25 @@ const app = createApp({
     });
     const compName = (key) => {
       const c = meta.components.find(x => x.key === key);
-      return c ? c.name : (key || "pg");
+      return c ? c.name : ({ systune: "系统调优" }[key] || key || "pg");
     };
     const modeHint = computed(() => (curMode.value && curMode.value.hint) || "");
+    // 预计耗时：基准分钟（在线、最小机器数）按机器数放大、离线打折；
+    // 与后端 registry.estimate_minutes 同一公式，确认步展示预计完成时刻
+    const etaMinutes = computed(() => {
+      const m = curMode.value;
+      if (!m || !m.eta_minutes) return 0;
+      const n = Math.max(m.hosts.min, wizard.hosts.length);
+      let est = m.eta_minutes * (0.4 + 0.6 * n / m.hosts.min);
+      if (wizard.offline) est *= 0.6;
+      return Math.max(1, Math.round(est));
+    });
+    const etaText = computed(() => {
+      if (!etaMinutes.value) return "暂无估算";
+      const d = new Date(Date.now() + etaMinutes.value * 60000);
+      const hm = String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+      return `约 ${etaMinutes.value} 分钟 · 预计 ${hm} 完成`;
+    });
     const hostRole = (i) => {
       const role = curMode.value && curMode.value.role;
       if (role === "master_slave") return i === 0 ? "主库" : `从库${i}`;
@@ -79,7 +107,8 @@ const app = createApp({
       const spec = meta.components.find(c => c.key === (key || wizard.component));
       if (spec && spec.modes[m]) return spec.modes[m].label;
       return { single: "单机", master_slave: "主从", ha: "HA 高可用", cluster: "集群",
-               distributed: "分布式集群", bundle: "离线包", teardown: "卸载" }[m] || m;
+               distributed: "分布式集群", bundle: "离线包", teardown: "卸载",
+               tune: "场景调优", rollback: "备份回滚" }[m] || m;
     };
     const canAddHost = computed(() => curMode.value && wizard.hosts.length < curMode.value.hosts.max);
     const addLabel = computed(() => (curMode.value && curMode.value.add_label) || "+ 添加机器");
@@ -338,6 +367,8 @@ const app = createApp({
     const histPage = ref(1);
     const histTotal = ref(0);
     async function loadHistory(p = histPage.value) {
+      p = Number(p);   // 防事件对象等非法页码（如无参 @click 传入 MouseEvent）触发 422
+      if (!Number.isInteger(p) || p < 1) p = 1;
       try {
         const r = await api(`/api/tasks?page=${p}&page_size=${histSize.value}`);
         history.value = r.tasks; histPage.value = r.page; histTotal.value = r.total;
@@ -352,6 +383,8 @@ const app = createApp({
     const depPage = ref(1);
     const depTotal = ref(0);
     async function loadDeployTasks(p = depPage.value) {
+      p = Number(p);
+      if (!Number.isInteger(p) || p < 1) p = 1;
       try {
         const r = await api(`/api/tasks?kind=deploy&page=${p}&page_size=${depSize.value}`);
         deployTasks.value = r.tasks; depPage.value = r.page; depTotal.value = r.total;
@@ -386,6 +419,17 @@ const app = createApp({
         el && el.scrollIntoView({ behavior: "smooth", block: "start" });
       });
     }
+    // 刷新反馈：列表数据未变化时点击刷新也有可见回应（已刷新 HH:MM:SS）；
+    // 集群状态刷新同时重查已选任务的状态结果，卸载/历史保持当前页码
+    const refreshMark = reactive({ history: "", status: "", teardown: "" });
+    const markRefresh = (k) => { refreshMark[k] = new Date().toTimeString().slice(0, 8); };
+    async function refreshHistory() { await loadHistory(histPage.value); markRefresh("history"); }
+    async function refreshStatus() {
+      await loadDeployTasks(depPage.value);
+      if (statusTaskId.value) await loadStatus();
+      markRefresh("status");
+    }
+    async function refreshTeardown() { await loadDeployTasks(depPage.value); markRefresh("teardown"); }
 
     const tdComponent = ref("pg");
     const tdHosts = ref([newHost()]);
@@ -447,7 +491,7 @@ const app = createApp({
     async function submitBundle() {
       bundleError.value = "";
       if (!bundleHelper.ip || !bundleHelper.ssh_pass) {
-        bundleError.value = "请填写 RPM 辅助机 IP 与密码"; return;
+        bundleError.value = "请填写辅助机 IP 与密码"; return;
       }
       submitting.value = true;
       try {
@@ -571,17 +615,353 @@ const app = createApp({
       uploading.value = false;
     }
 
+    // ---------------- 系统调优（sysctl-tune.sh 场景化内核调优） ----------------
+    const tune = reactive({
+      hosts: [newHost()], scenario: "general", scenarios: [], recommend: {}, notes: {},
+      backupRoot: "/var/backups/sysctl-tune",
+      opts: { no_apply: false, no_limits_d: false, thp: "", persist_thp: false,
+              tfo: "", no_bbr: false, with_tmpfs: false, slim_services: false, io_cpu: false },
+      error: "", dryRunning: false, dryResults: [],
+      taskId: "", status: "", logs: [], results: [],
+      confirmShow: false, submitting: false,
+      backupHost: "", backups: [], backupsLoading: false, backupsLoaded: false, backupsError: "",
+      // 可编辑参数清单：rules/paramRisk/groups 由 scenarios 下发；基线推荐仅由无覆盖 dry-run 写入
+      rules: {}, paramRisk: {}, baseRecommend: {}, baseNofile: 0,
+      groups: [], groupCollapsed: {}, groupFilter: "",
+      overrides: {}, deletes: [], customs: [],
+      newKey: "", newValue: "", editError: "",
+      ovErrors: [], ovWarnings: [], ovRisk: [], confirmedRisk: false,
+    });
+    const tuneAutoScroll = ref(true);
+    const tuneLogBox = ref(null);
+    let tuneWs = null, tuneWsRetry = null, tuneLastSeq = 0;
+
+    async function loadTuneScenarios() {
+      if (tune.scenarios.length) return;
+      try {
+        const r = await api("/api/systune/scenarios");
+        tune.scenarios = r.scenarios; tune.recommend = r.recommend || {};
+        tune.notes = r.param_notes || {};
+        tune.rules = r.param_rules || {}; tune.paramRisk = r.param_risk || {};
+        tune.groups = r.param_groups || [];
+        tune.backupRoot = r.backup_root || tune.backupRoot;
+      } catch (e) { /* ignore */ }
+    }
+    const tuneScenarioDescOf = (k) => { const s = tune.scenarios.find(x => x.key === k); return s ? s.desc : ""; };
+    const tuneScenarioDesc = computed(() => tuneScenarioDescOf(tune.scenario));
+    const TUNE_OPT_LABELS = {
+      no_apply: "仅写文件不生效（--no-apply）", no_limits_d: "不写 limits.d（--no-limits-d）",
+      persist_thp: "THP 持久化（--persist-thp）", no_bbr: "强制关闭 BBR（--no-bbr）",
+      with_tmpfs: "tmpfs 挂载（--with-tmpfs）", slim_services: "服务瘦身（--slim-services）",
+      io_cpu: "I/O 与 CPU 调优（--io-cpu）",
+    };
+    const TUNE_HIGH_RISK = [
+      { key: "with_tmpfs", label: "tmpfs 挂载（--with-tmpfs）",
+        impact: "/tmp、/var/tmp 挂为内存文件系统（size=1g），重启数据丢失，确认无落盘依赖（core dump / 本地缓存 / 临时文件）" },
+      { key: "slim_services", label: "服务瘦身（--slim-services）",
+        impact: "stop+disable 桌面/外设/邮件类服务（postfix 关闭后系统邮件通知不可用，tuned 关闭后动态调优 profile 失效），原状态记入备份可回滚" },
+      { key: "io_cpu", label: "I/O 与 CPU 调优（--io-cpu）",
+        impact: "I/O 调度器与 CPU 调频 performance，仅运行时生效，重启失效" },
+    ];
+    const tuneHighRisk = computed(() => TUNE_HIGH_RISK.filter(x => tune.opts[x.key]));
+    const tuneOptsText = computed(() => {
+      const parts = Object.entries(TUNE_OPT_LABELS).filter(([k]) => tune.opts[k]).map(([, v]) => v);
+      if (tune.opts.thp) parts.push(`THP 强制 ${tune.opts.thp}（--thp）`);
+      if (tune.opts.tfo) parts.push(tune.opts.tfo === "on" ? "强制开启 TFO（--tfo）" : "强制关闭 TFO（--no-tfo）");
+      return parts.join("；");
+    });
+    // ---------------- 可编辑参数清单（覆盖仅作用于本次任务下发，不改脚本场景默认） ----------------
+    function resetTuneEdits(clearBase) {
+      tune.overrides = {}; tune.deletes = []; tune.customs = [];
+      tune.ovErrors = []; tune.ovWarnings = []; tune.ovRisk = []; tune.editError = "";
+      tune.confirmedRisk = false;
+      if (clearBase) { tune.baseRecommend = {}; tune.baseNofile = 0; }
+    }
+    watch(() => tune.scenario, () => resetTuneEdits(true));   // 换场景基线失效，编辑全部作废
+    const tuneEditRows = computed(() => {
+      const rows = Object.keys(tune.baseRecommend).map(k => ({
+        key: k, custom: false, ref: null, recommend: tune.baseRecommend[k],
+        deleted: tune.deletes.includes(k),
+        modified: tune.overrides[k] !== undefined &&
+          String(tune.overrides[k]).replace(/\s+/g, " ").trim() !== tune.baseRecommend[k],
+      }));
+      tune.customs.forEach(c => rows.push({ key: c.key, custom: true, ref: c, recommend: "", deleted: false, modified: true }));
+      return rows;
+    });
+    // 分组分段：分组元数据由后端 /scenarios 下发（解析自脚本分组注释），前端不另维护分组表；
+    // 过滤时自动展开命中分组、隐藏无命中分组；自定义行若命中脚本分组的键则自动归入该组
+    //（与脚本同源，不自造归属），其余归预留的「自定义新增」组，同键只渲染一次
+    const tuneEditGroups = computed(() => {
+      const rows = tuneEditRows.value;
+      const byKey = {};
+      rows.forEach(r => { byKey[r.key] = r; });
+      const q = tune.groupFilter.trim().toLowerCase();
+      const hit = r => !q || r.key.toLowerCase().includes(q) ||
+        (tune.notes[r.key] || "").toLowerCase().includes(q);
+      const gs = tune.groups.length ? tune.groups
+        : [{ key: "all", name: "全部参数", keys: rows.filter(r => !r.custom).map(r => r.key) },
+           { key: "custom", name: "自定义新增", keys: [] }];
+      const used = new Set(), out = [];
+      const push = (key, name, rs) => {
+        rs.forEach(r => used.add(r.key));
+        if (q) rs = rs.filter(hit);
+        if (!rs.length) return;
+        out.push({ key, name, rows: rs,
+          modified: rs.filter(r => r.modified && !r.deleted).length,
+          deleted: rs.filter(r => r.deleted).length });
+      };
+      for (const g of gs) {
+        // byKey 含自定义行：键命中脚本分组时自然路由入该组；custom 组只留未路由的
+        if (g.key === "custom") { push(g.key, g.name, rows.filter(r => r.custom && !used.has(r.key))); continue; }
+        push(g.key, g.name, (g.keys || []).map(k => byKey[k]).filter(Boolean));
+      }
+      // 分组元数据未覆盖的键（如脚本新增键但元数据未更新）归尾部兜底组
+      push("_rest", "其他参数", rows.filter(r => !r.custom && !used.has(r.key)));
+      return out;
+    });
+    // 默认展开：清单是编辑主工作区，已修改/高风险/删除行需保持可见；过滤时强制展开命中组
+    const tuneGroupCollapsed = (g) => !tune.groupFilter.trim() && !!tune.groupCollapsed[g.key];
+    const toggleTuneGroup = (g) => { tune.groupCollapsed[g.key] = !tune.groupCollapsed[g.key]; };
+    // 结果区文件清单：以任务真实报告的路径为准，同路径借用预演 dry-run 的 upsert 分类；
+    // 仅预演出现的路径标注「来自预演」，不猜测路径
+    function tuneFilesFor(r) {
+      const dry = (tune.dryResults.find(x => x.host === r.host) || {}).files || [];
+      const map = new Map();
+      (r.files || []).forEach(f => map.set(f.path, { ...f, src: "task" }));
+      dry.forEach(f => {
+        const cur = map.get(f.path);
+        if (cur) {
+          if (f.action === "upsert") cur.action = "upsert";
+          if (f.existed && !cur.existed) cur.existed = true;
+        } else map.set(f.path, { ...f, src: "preview" });
+      });
+      return [...map.values()];
+    }
+    // 提交体：空白（tab/连续空格）归一为单空格，与后端落盘/verify 语义一致；
+    // 与推荐值相同的改值视为未修改；空值也提交由后端给出具体原因
+    function tuneOverridePayload() {
+      const overrides = {};
+      for (const [k, raw] of Object.entries(tune.overrides)) {
+        if (tune.deletes.includes(k)) continue;
+        const v = String(raw).replace(/\s+/g, " ").trim();
+        if (v !== tune.baseRecommend[k]) overrides[k] = v;
+      }
+      tune.customs.forEach(c => {
+        if (!tune.deletes.includes(c.key)) overrides[c.key] = String(c.value).replace(/\s+/g, " ").trim();
+      });
+      return { overrides, deletes: [...tune.deletes] };
+    }
+    const tuneHasEdit = computed(() => {
+      const p = tuneOverridePayload();
+      return Object.keys(p.overrides).length > 0 || p.deletes.length > 0;
+    });
+    let tuneOvTimer = null;
+    async function validateTuneOverrides() {
+      const p = tuneOverridePayload();
+      if (!Object.keys(p.overrides).length && !p.deletes.length) {
+        tune.ovErrors = []; tune.ovWarnings = []; tune.ovRisk = []; return;
+      }
+      try {
+        const r = await api("/api/systune/validate-overrides", "POST", {
+          scenario: tune.scenario, recommend: tune.baseRecommend, nofile: tune.baseNofile,
+          overrides: p.overrides, deletes: p.deletes,
+        });
+        tune.ovErrors = r.errors || []; tune.ovWarnings = r.warnings || []; tune.ovRisk = r.risk || [];
+      } catch (e) { tune.ovErrors = [e.message]; }
+    }
+    watch(() => [tune.overrides, tune.deletes, tune.customs], () => {
+      if (tuneOvTimer) clearTimeout(tuneOvTimer);
+      tuneOvTimer = setTimeout(validateTuneOverrides, 300);   // 防抖镜像校验，与后端同规则
+    }, { deep: true });
+    function setTuneValue(key, val) {
+      if (val === tune.baseRecommend[key]) delete tune.overrides[key];
+      else tune.overrides[key] = val;
+    }
+    function resetTuneRow(r) {
+      if (r.custom) tune.customs = tune.customs.filter(c => c.key !== r.key);
+      else delete tune.overrides[r.key];
+      tune.deletes = tune.deletes.filter(x => x !== r.key);
+    }
+    function deleteTuneRow(r) {
+      if (r.custom) { resetTuneRow(r); return; }   // 自定义行删除=移除条目
+      delete tune.overrides[r.key];
+      if (!tune.deletes.includes(r.key)) tune.deletes.push(r.key);
+    }
+    const restoreTuneRow = (key) => { tune.deletes = tune.deletes.filter(x => x !== key); };
+    const resetAllTune = () => resetTuneEdits(false);
+    function addTuneCustom() {
+      tune.editError = "";
+      const k = tune.newKey.trim(), v = tune.newValue.replace(/\s+/g, " ").trim();
+      if (!/^[a-z0-9][a-z0-9_-]*(\.[a-z0-9][a-z0-9_-]*)+$/.test(k) || k.length > 128) {
+        tune.editError = "参数键不合法：小写字母/数字/下划线/连字符，点分段（如 net.core.somaxconn）"; return;
+      }
+      if (k in tune.baseRecommend || tune.customs.some(c => c.key === k)) {
+        tune.editError = `${k} 已在清单中，请直接在该行修改`; return;
+      }
+      if (!v) { tune.editError = "请填写参数取值"; return; }
+      if (!/^[A-Za-z0-9 _.-]+$/.test(v)) {
+        tune.editError = "取值含非法字符（仅允许字母/数字/空格/._-，禁 shell 元字符）"; return;
+      }
+      tune.deletes = tune.deletes.filter(x => x !== k);
+      tune.customs.push({ key: k, value: v });
+      tune.newKey = ""; tune.newValue = "";
+    }
+    const tuneCleanParams = () => {
+      const p = { hosts: cleanHosts(tune.hosts), scenario: tune.scenario, options: { ...tune.opts } };
+      const ov = tuneOverridePayload();
+      if (Object.keys(ov.overrides).length) p.options.overrides = ov.overrides;
+      if (ov.deletes.length) p.options.deletes = ov.deletes;
+      return p;
+    };
+    function validTune() {
+      const err = validHosts(tune.hosts);
+      if (err) { tune.error = err; return false; }
+      if (!tune.scenario) { tune.error = "请选择调优场景"; return false; }
+      return true;
+    }
+    async function runTuneDry() {
+      tune.error = ""; if (!validTune()) return;
+      const hasEdit = tuneHasEdit.value;
+      if (hasEdit) {
+        await validateTuneOverrides();
+        if (tune.ovErrors.length) { tune.error = "自定义参数校验未通过：" + tune.ovErrors.join("；"); return; }
+      }
+      tune.dryRunning = true; tune.dryResults = [];
+      try {
+        const r = await api("/api/systune/dry-run", "POST", {
+          params: tuneCleanParams(), recommend: tune.baseRecommend, nofile: tune.baseNofile,
+        });
+        tune.dryResults = r.results;
+        if (!hasEdit) {   // 基线推荐仅由无覆盖 dry-run 写入（带覆盖时 recommend 已是覆盖后值）
+          const ok = r.results.find(x => x.ok);
+          tune.baseRecommend = ok ? (ok.recommend || {}) : {};
+          tune.baseNofile = ok ? (ok.nofile || 0) : 0;
+          resetTuneEdits(false);
+        }
+      } catch (e) { tune.error = e.message; }
+      tune.dryRunning = false;
+    }
+    async function openTuneConfirm() {
+      tune.error = ""; if (!validTune()) return;
+      if (tuneHasEdit.value) {
+        await validateTuneOverrides();
+        if (tune.ovErrors.length) { tune.error = "自定义参数校验未通过：" + tune.ovErrors.join("；"); return; }
+      }
+      tune.confirmedRisk = false;
+      tune.confirmShow = true;
+    }
+    async function submitTune() {
+      tune.error = ""; tune.submitting = true;
+      try {
+        const r = await api("/api/systune/run", "POST", {
+          params: tuneCleanParams(), confirmed: true,
+          recommend: tune.baseRecommend, nofile: tune.baseNofile,
+          confirmed_risk: tune.confirmedRisk,
+        });
+        tune.confirmShow = false;
+        startTuneTask(r.task_id);
+      } catch (e) { tune.error = e.message; }
+      tune.submitting = false;
+    }
+    function startTuneTask(id) {
+      tune.taskId = id; tune.status = "running"; tune.logs = []; tune.results = [];
+      tuneLastSeq = 0;
+      connectTuneWS(id);
+      refreshRunning();
+    }
+    function applyTuneEvent(ev) {
+      if (ev.type === "log") {
+        tune.logs.push({ ts: ev.ts, message: ev.message, level: ev.level || "info" });
+        if (tune.logs.length > 5000) tune.logs.splice(0, tune.logs.length - 5000);
+      } else if (ev.type === "tune_result") {
+        tune.results = tune.results.filter(x => x.host !== ev.host);
+        tune.results.push(ev);
+      } else if (ev.type === "done") {
+        tune.status = ev.success ? "success" : (ev.cancelled ? "cancelled" : "failed");
+        if (ev.error) tune.error = ev.error;
+        refreshRunning();
+        loadTuneBackups(true);   // 执行/回滚完成后自动刷新备份列表
+      }
+      tuneLastSeq = Math.max(tuneLastSeq, ev.seq || 0);
+    }
+    function closeTuneWS() {
+      if (tuneWsRetry) { clearTimeout(tuneWsRetry); tuneWsRetry = null; }
+      if (tuneWs) { tuneWs.onclose = null; tuneWs.close(); tuneWs = null; }
+    }
+    function connectTuneWS(id) {
+      closeTuneWS();
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      tuneWs = new WebSocket(`${proto}://${location.host}/deploy/ws/tasks/${id}?after=${tuneLastSeq}`);
+      tuneWs.onmessage = (m) => { try { applyTuneEvent(JSON.parse(m.data)); } catch (e) { /* ignore */ } };
+      tuneWs.onclose = (ev) => {
+        if (ev.code === 4401) { location.href = "/login?next=/deploy/"; return; }
+        if (tune.taskId === id && tune.status === "running") {
+          tuneWsRetry = setTimeout(async () => {
+            // 断线期间的事件用 REST 分批补齐后再重连（与进度页同语义）
+            try {
+              while (true) {
+                const r = await api(`/api/tasks/${id}/events?after=${tuneLastSeq}&limit=500`);
+                r.events.forEach(applyTuneEvent);
+                if (!r.has_more || !r.events.length) break;
+              }
+              const rec = await api(`/api/tasks/${id}`);
+              if (rec.status !== "running" && tune.status === "running") tune.status = rec.status;
+            } catch (e) { /* ignore */ }
+            if (tune.taskId === id) connectTuneWS(id);
+          }, 2000);
+        }
+      };
+    }
+    watch(() => tune.logs.length, () => {
+      if (tuneAutoScroll.value) nextTick(() => {
+        const el = tuneLogBox.value;
+        if (el) el.scrollTop = el.scrollHeight;
+      });
+    });
+    async function loadTuneBackups(quiet) {
+      const ip = tune.backupHost || (tune.hosts.find(h => h.ip) || {}).ip || "";
+      if (!ip) { if (!quiet) tune.backupsError = "请先填写目标主机"; return; }
+      const h = tune.hosts.find(x => x.ip === ip);
+      if (!h || !h.ssh_pass) { if (!quiet) tune.backupsError = "该主机未在上表填写 SSH 密码"; return; }
+      tune.backupHost = ip; tune.backupsLoading = true; tune.backupsError = "";
+      try {
+        const r = await api("/api/systune/backups", "POST", { params: { hosts: cleanHosts([h]) } });
+        tune.backups = r.backups; tune.backupsLoaded = true;
+      } catch (e) { tune.backupsError = e.message; tune.backups = []; }
+      tune.backupsLoading = false;
+    }
+    async function rollbackTune(b) {
+      const h = tune.hosts.find(x => x.ip === tune.backupHost);
+      if (!h) { alert("该主机不在上方主机表中，请先填写凭据"); return; }
+      if (!confirm(`确认对 ${tune.backupHost} 回滚备份 ${b.name}？\n仅恢复配置文件，部分运行时参数（含 THP）需重启才还原。`)) return;
+      tune.error = "";
+      try {
+        const r = await api("/api/systune/rollback", "POST",
+          { params: { hosts: cleanHosts([h]) }, dir: b.path });
+        startTuneTask(r.task_id);
+      } catch (e) { tune.error = e.message; }
+    }
+    // 部署向导→系统调优推荐联动：仅预填主机与场景，不自动执行
+    const tuneRecommend = computed(() => tune.recommend[wizard.component] || "");
+    function gotoTuneFromWizard() {
+      tune.hosts = cleanHosts(wizard.hosts);
+      tune.scenario = tuneRecommend.value;
+      tune.error = ""; tune.dryResults = []; resetTuneEdits(true);
+      openView("tune");
+    }
+
     // ---------------- 初始化 ----------------
     watch(baseView, (p) => {
       if (p === "history") loadHistory(1);
       if (["status", "teardown"].includes(p)) { loadHistory(1); loadDeployTasks(1); }
       if (p === "bundle") { loadBundles(1); loadBundleDir(); }
       if (p === "wizard") loadWizardBundles();
+      if (p === "tune") loadTuneScenarios();
     });
     onMounted(async () => {
       try { Object.assign(meta, await api("/api/meta")); } catch (e) { /* ignore */ }
       resetParams(); resetBundleForm();
-      loadHistory(); loadBundles(); loadBundleDir(); loadWizardBundles();
+      loadHistory(); loadBundles(); loadBundleDir(); loadWizardBundles(); loadTuneScenarios();
       setInterval(refreshRunning, 5000);
     });
 
@@ -596,17 +976,18 @@ const app = createApp({
       refresh: (key) => {
         const b = key.split(":")[0];
         if (b === "progress") { const v = PROGRESS_VIEWS[key.slice(9)]; if (v) v.refresh(); return; }
-        if (b === "history") loadHistory(1);
-        else if (b === "status") { loadDeployTasks(1); if (statusTaskId.value) loadStatus(); }
-        else if (b === "teardown") { loadHistory(1); loadDeployTasks(1); }
+        if (b === "history") refreshHistory();
+        else if (b === "status") refreshStatus();
+        else if (b === "teardown") refreshTeardown();
         else if (b === "bundle") { loadBundles(1); loadBundleDir(); }
         else if (b === "wizard") { loadWizardBundles(); if (wizard.step >= 3) loadConfPreview(); }
+        else if (b === "tune") { loadTuneScenarios(); if (tune.backupHost) loadTuneBackups(); }
       },
     };
 
     return {
       activeKey, baseView, openedKeys, progressKeys, openView, openTask, onTaskDone, renameTab,
-      pages, meta, runningId, submitting, modeCards, compName,
+      pages, meta, runningId, submitting, modeCards, compName, etaText,
       wizard, curSpec, curMode, modeHint, hostRole, modeName, newHost, addHost,
       canAddHost, addLabel, canRemove, paramFields, packageFields, packageField, offlineField,
       summaryFields, clearMiss, testConn, gotoStep, submitDeploy, connChecking,
@@ -616,12 +997,19 @@ const app = createApp({
       history, histPage, histTotal, loadHistory, histSize, depSize, bundleSize,
       deployTasks, depPage, depTotal, loadDeployTasks,
       statusTaskId, statusTitle, statusData, statusLoading, statusError, isPgStatus, loadStatus, quickStatus,
+      refreshMark, refreshHistory, refreshStatus, refreshTeardown,
       tdComponent, tdHosts, teardownManual, quickTeardown, redeploy,
       bundles, bundlePage, bundleTotal, bundleComponent, bundleForm, bundleHelper, bundleSpecs, bundleFields,
       bundleError, submitBundle, loadBundles, bundleDir, loadBundleDir, saveBundleDir, pickBundles,
       bundlePickValue, pickBundle, offlineMissing,
       picker, loadFs, openPicker, pickFile,
       uploading, uploadInput, chooseUpload, onUploadFile,
+      tune, tuneAutoScroll, tuneLogBox, tuneScenarioDesc, tuneScenarioDescOf, tuneHighRisk, tuneOptsText,
+      runTuneDry, openTuneConfirm, submitTune, loadTuneBackups, rollbackTune,
+      tuneRecommend, gotoTuneFromWizard,
+      tuneEditRows, tuneHasEdit, setTuneValue, resetTuneRow, deleteTuneRow, restoreTuneRow,
+      resetAllTune, addTuneCustom,
+      tuneEditGroups, tuneGroupCollapsed, toggleTuneGroup, tuneFilesFor,
     };
   },
 });
@@ -670,11 +1058,29 @@ app.component("progress-view", {
     const task = reactive({
       id: props.taskId, title: "", kind: "", status: "running", percent: 0, stageLabel: "",
       hosts: {}, logs: [], error: "", bundle: "",
+      createdAt: "", finishedAt: "", etaMinutes: 0,
     });
     const logInfo = reactive({ total: 0, hasEarlier: false, loading: false });
     const autoScroll = ref(true);
     const logBox = ref(null);
     let ws = null, wsRetry = null, lastSeq = 0, suppressScroll = false;
+    // 剩余时间动态估算的时钟（15s 一跳，页签关闭即停）
+    const now = ref(Date.now());
+    let tick = null;
+    const etaInfo = computed(() => {
+      const start = parseTs(task.createdAt);
+      if (!start) return "";
+      if (task.status !== "running") {
+        const end = parseTs(task.finishedAt) || now.value;
+        return `耗时 ${fmtDur(Math.max(0, end - start))}`;
+      }
+      const elapsed = Math.max(0, now.value - start);
+      // 进度≥5% 后按已耗时/进度外推；起步阶段用后端基准估算扣已耗时
+      const remain = task.percent >= 5
+        ? elapsed * (100 - task.percent) / task.percent
+        : Math.max(60000, (task.etaMinutes || 10) * 60000 - elapsed);
+      return `剩余约 ${fmtDur(remain)} · 预计 ${hmOf(now.value + remain)} 完成`;
+    });
 
     function applyEvent(ev) {
       if (ev.type === "log") {
@@ -689,6 +1095,7 @@ app.component("progress-view", {
         task.status = ev.success ? "success" : (ev.cancelled ? "cancelled" : "failed");
         task.error = ev.error || "";
         task.bundle = ev.bundle || "";
+        if (!task.finishedAt) task.finishedAt = nowStr();
         if (ev.success) task.percent = 100;
         emit("done", task.kind);
       }
@@ -730,12 +1137,15 @@ app.component("progress-view", {
       Object.assign(task, {
         id, title: "", kind: "", status: "running", percent: 0, stageLabel: "",
         hosts: {}, logs: [], error: "", bundle: "",
+        createdAt: "", finishedAt: "", etaMinutes: 0,
       });
       lastSeq = 0;
       Object.assign(logInfo, { total: 0, hasEarlier: false, loading: false });
       try {
         const rec = await api(`/api/tasks/${id}`);
         task.title = rec.title; task.kind = rec.kind;
+        task.createdAt = rec.created_at || ""; task.finishedAt = rec.finished_at || "";
+        task.etaMinutes = rec.eta_minutes || 0;
         emit("title", rec.title);
         // 只拉最新一批日志，更早的按需向前翻页
         const r = await api(`/api/tasks/${id}/events?after=0&limit=300`);
@@ -786,9 +1196,11 @@ app.component("progress-view", {
         if (el) el.scrollTop = el.scrollHeight;
       });
     });
-    onMounted(() => { PROGRESS_VIEWS[props.taskId] = { refresh: load }; load(); });
-    onUnmounted(() => { delete PROGRESS_VIEWS[props.taskId]; closeWS(); });
-    return { task, logInfo, autoScroll, logBox, loadEarlier, cancelTask, statusText, hostStatusText };
+    onMounted(() => { PROGRESS_VIEWS[props.taskId] = { refresh: load }; load();
+      tick = setInterval(() => { now.value = Date.now(); }, 15000); });
+    onUnmounted(() => { delete PROGRESS_VIEWS[props.taskId]; closeWS();
+      if (tick) { clearInterval(tick); tick = null; } });
+    return { task, logInfo, autoScroll, logBox, loadEarlier, cancelTask, statusText, hostStatusText, etaInfo };
   },
   template: `
       <h1>任务进度 <small v-if="task.title">{{ task.title }}</small></h1>
@@ -798,6 +1210,10 @@ app.component("progress-view", {
           <span class="stage-label">{{ task.stageLabel || '准备中' }}</span>
           <span class="percent">{{ task.percent }}%</span>
           <button v-if="task.status==='running'" class="mini danger" @click="cancelTask">取消任务</button>
+        </div>
+        <div v-if="task.createdAt" class="hint eta-hint">开始时间 {{ task.createdAt }}
+          <template v-if="etaInfo"> · {{ etaInfo }}</template>
+          <template v-if="task.status==='running' && task.etaMinutes"> · 预计耗时约 {{ task.etaMinutes }} 分钟</template>
         </div>
         <div class="bar"><div class="bar-in" :class="{fail: task.status==='failed'||task.status==='cancelled'}"
              :style="{width: task.percent+'%'}"></div></div>
@@ -828,5 +1244,50 @@ app.component("progress-view", {
         </div>
       </div>`,
 });
+
+// 输入框通用清除：单例浮动「×」按钮（fixed 定位，焦点跟随当前输入框），不侵入任何
+// 模板结构、自动覆盖 Vue 动态渲染的全部文本类 input/textarea。非空且聚焦时显示，
+// 点击清空后派发 input+change 事件同步 v-model；避开密码「小眼睛」与数字框步进按钮。
+(function initInputClear() {
+  const SEL = "input:not([type=checkbox]):not([type=radio]):not([type=file])" +
+    ":not([type=range]):not([type=color]):not([type=submit]):not([type=button])" +
+    ":not([readonly]):not([disabled]), textarea:not([readonly]):not([disabled])";
+  const match = (el) => !!el && !!el.matches && el.matches(SEL);
+  const btn = document.createElement("button");
+  btn.type = "button"; btn.className = "input-clear"; btn.tabIndex = -1;
+  btn.title = "清空"; btn.textContent = "\u00d7";
+  document.body.appendChild(btn);
+  const hide = () => { btn.style.display = "none"; };
+  // 目标优先取当前活动元素（mousedown 已 preventDefault，点击时焦点必在输入框），
+  // 自动聚焦的输入框即使未触发 focusin 也能经 input 事件定位
+  const target = () => match(document.activeElement) ? document.activeElement : null;
+  const place = () => {
+    const el = target();
+    if (!el || !el.isConnected || !el.value) { hide(); return; }
+    const r = el.getBoundingClientRect();
+    if (!r.width || !r.height || r.bottom < 0 || r.top > innerHeight) { hide(); return; }
+    let right = 6;   // 距输入框右缘内缩量
+    if (el.closest(".pwd-wrap")) right += 26;          // 避开密码明文/密文小眼睛
+    if (el.type === "number") right += 18;             // 避开数字步进按钮
+    btn.style.display = "";
+    btn.style.top = (r.top + Math.max(2, (r.height - 18) / 2)) + "px";
+    btn.style.left = (r.right - right - 18) + "px";
+  };
+  document.addEventListener("focusin", (e) => { if (match(e.target)) place(); else hide(); });
+  document.addEventListener("focusout", () => { setTimeout(() => { if (!target()) hide(); }, 0); });
+  document.addEventListener("input", (e) => { if (match(e.target)) place(); }, true);
+  document.addEventListener("scroll", () => place(), true);
+  window.addEventListener("resize", () => place());
+  btn.addEventListener("mousedown", (e) => e.preventDefault());   // 不抢焦点，清除后光标留原框
+  btn.addEventListener("click", () => {
+    const el = target();
+    if (!el) return;
+    el.value = "";
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    el.focus();
+    hide();
+  });
+})();
 
 app.mount("#app");

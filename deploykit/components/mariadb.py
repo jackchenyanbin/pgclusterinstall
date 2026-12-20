@@ -137,7 +137,7 @@ def render_my_cnf(config, galera_ip=None, node_idx=1):
     bp, port = config["prefix"], config["port"]
     lines = [
         "# 由 deploykit 生成 · MariaDB " + ("Galera" if galera_ip else "单机"),
-        "# 日志保留 30 天 / 总量上限 5GB，mariadb-log-clean.timer 每日 03:10 清理",
+        f"# 日志{common.log_policy_text(config)}，mariadb-log-clean.timer 每日 03:10 清理",
         "[mysqld]",
         f"basedir={bp}",
         f"datadir={config['data_dir']}",
@@ -401,10 +401,14 @@ def deploy_one(config, host=None, galera=False, node_idx=1):
         ctx.stage("verify", "验证服务与账号", 0)
         if not common.wait_port(ssh, port, tries=60):
             return _fail(f"端口 {port} 未监听")
-        # 客户端硬链到 /usr/local/bin（备份平台远端工具探测兼容）
+        # 客户端链到 /usr/local/bin（备份平台远端工具探测兼容）：同设备优先硬链
+        # （AIDBM find -type f 不匹配软链）；/opt 与 /usr 不同挂载点（openSUSE 等）硬链
+        # 报 "Invalid cross-device link"，回退软链保证部署可用。
         ok, msg = common.run_cmds(ssh, [
-            f"ln -f {bp}/bin/mariadb-dump /usr/local/bin/mysqldump",
-            f"ln -f {bp}/bin/mariadb /usr/local/bin/mysql"])
+            f"ln -f {bp}/bin/mariadb-dump /usr/local/bin/mysqldump 2>/dev/null "
+            f"|| ln -sf {bp}/bin/mariadb-dump /usr/local/bin/mysqldump",
+            f"ln -f {bp}/bin/mariadb /usr/local/bin/mysql 2>/dev/null "
+            f"|| ln -sf {bp}/bin/mariadb /usr/local/bin/mysql"])
         if not ok:
             return _fail(f"客户端工具链接失败: {msg}")
         # 初始化后 root 空密码（unix_socket）→ 设置密码并开放远程 root（备份联动走 TCP）
@@ -632,7 +636,7 @@ def query_status(config):
         ["监听端口", port], ["安装目录", bp],
         ["配置文件", f"{bp}/conf/my.cnf"], ["数据目录", f"{bp}/data"],
         ["日志目录", f"{bp}/logs"],
-        ["日志清理", "mariadb-log-clean.timer（保留 30 天 / 上限 5GB）"]]})
+        ["日志清理", f"mariadb-log-clean.timer（{common.log_policy_text(config)}）"]]})
     return out
 
 
@@ -662,7 +666,7 @@ BUNDLE = {
     }],
     "rpms": DEPS,
     "manifest": lambda p: {"mariadb_version": p.get("version") or DEFAULT_VERSION},
-    "name": lambda p, el: (f"mariadb-offline-{p.get('version') or DEFAULT_VERSION}-el{el}-"
+    "name": lambda p, el: (f"mariadb-offline-{p.get('version') or DEFAULT_VERSION}-{el}-"
                            f"{datetime.now().strftime('%Y%m%d')}.tar.gz"),
 }
 

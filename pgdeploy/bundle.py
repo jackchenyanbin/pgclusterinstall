@@ -6,8 +6,8 @@
   etcd        本地包 或 华为云/GitHub/Google 多源下载（与 ha_impl 一致）
   wheels      本机 pip download（按辅助机 python 版本取 manylinux 二进制 wheel，
               纯 Python 依赖允许 sdist，目标机离线可构建）
-  rpms        SSH 到辅助机（与目标机同 OS 大版本、可联网/有光盘源）
-              dnf download --resolve --alldeps 收集编译依赖闭包
+  rpms/debs   SSH 到辅助机（与目标机同 OS 家族与版本、可联网/有光盘源）
+              rhel: dnf download --resolve --alldeps；debian: apt 闭包；suse: zypper 缓存
 """
 import json
 import os
@@ -19,6 +19,7 @@ import urllib.request
 from datetime import datetime
 
 from . import context as _ctx
+from . import os_family
 from . import pg_impl
 from .offline import sha256_of, EXTRA_RPMS
 
@@ -127,41 +128,22 @@ def collect_wheels(wheels_dir, pyver, ctx):
 
 
 def collect_rpms(helper, work_dir, ctx):
-    """SSH 辅助机收集 RPM 闭包，返回本地 rpms.tar.gz 路径。"""
-    ssh = pg_impl.SSHClient(helper["ip"], helper.get("ssh_user", "root"),
-                            helper.get("ssh_pass", ""),
-                            port=int(helper.get("ssh_port") or 22))
-    if not ssh.connect():
-        raise RuntimeError(f"辅助机 {helper['ip']} SSH 连接失败")
-    try:
-        code, out, _ = ssh.exec_cmd("rpm -E %{rhel}", print_output=False)
-        el = out.strip() if code == 0 and out.strip().isdigit() else "8"
-        ctx.log(f"辅助机 OS 大版本: EL{el}")
-        deps = pg_impl.PG_COMPILE_DEPS_EL8 if el != "7" else pg_impl.DEFAULT_CONFIG["PG_COMPILE_DEPS"]
-        pkgs = f"{deps} {EXTRA_RPMS} python3-setuptools python3-wheel wget lz4 tar"
-        remote = "/tmp/pgbundle"
-        cmds = [
-            f"rm -rf {remote} && mkdir -p {remote}/rpms",
-            f"dnf install -y dnf-plugins-core >/dev/null 2>&1 || yum install -y yum-utils >/dev/null 2>&1 || true",
-        ]
-        if el == "7":
-            cmds.append(f"yumdownloader --resolve --destdir={remote}/rpms {pkgs} 2>&1 | tail -5")
+    """SSH 辅助机收集依赖闭包（三家族），返回 (本地tar路径, os_tag, family)。
+
+    rhel 保持 el{N} 标签与历史命令；debian 收 deb 闭包，suse 收 rpm 闭包。
+    """
+    def _pkgs(info):
+        fam = info["family"]
+        if fam == "rhel":
+            # EL7 与 EL8+ 包名不同，保留历史选择
+            deps = (pg_impl.DEFAULT_CONFIG["PG_COMPILE_DEPS"]
+                    if info["major"] and info["major"] <= 7 else pg_impl.PG_COMPILE_DEPS_EL8)
+            extra = EXTRA_RPMS
         else:
-            # --skip-broken：个别包名在新发行版不存在时不阻断整体收集
-            cmds.append(f"dnf download --resolve --alldeps --skip-broken --destdir={remote}/rpms {pkgs} 2>&1 | tail -5")
-        cmds.append(f"ls {remote}/rpms/*.rpm >/dev/null 2>&1 && tar -czf {remote}/rpms.tar.gz -C {remote} rpms")
-        for c in cmds:
-            code, out, err = ssh.exec_cmd(c, print_output=False, timeout=1800)
-            if code != 0:
-                raise RuntimeError(f"辅助机 RPM 收集失败: {c[:80]} → {(err or out)[-300:]}")
-        _, count_out, _ = ssh.exec_cmd(f"ls {remote}/rpms | wc -l", print_output=False)
-        ctx.log(f"辅助机收集 RPM 数量: {count_out.strip()}")
-        local = os.path.join(work_dir, "rpms.tar.gz")
-        ssh.sftp.get(f"{remote}/rpms.tar.gz", local)
-        ssh.exec_cmd(f"rm -rf {remote}", print_output=False)
-        return local, el
-    finally:
-        ssh.close()
+            deps = os_family.pg_compile_deps(fam)
+            extra = os_family.pip_prereqs(fam)
+        return f"{deps} {extra} python3-setuptools python3-wheel wget lz4 tar"
+    return os_family.collect_os_pkgs(helper, _pkgs, work_dir, ctx)
 
 
 def make_bundle(params, ctx):
@@ -175,7 +157,7 @@ def make_bundle(params, ctx):
     etcd_ver = params.get("etcd_version") or "3.5.12"
     helper = params.get("helper") or {}
     if not helper.get("ip") or not helper.get("ssh_pass"):
-        return False, "未填写 RPM 辅助机（需与目标机同 OS 大版本且可安装软件）"
+        return False, "未填写辅助机（需与目标机同 OS 家族与版本且可安装软件）"
     out_dir = params.get("output_dir") or os.path.join(
         os.environ.get("PG_DEPLOY_DATA_DIR", "data"), "bundles")
     os.makedirs(out_dir, exist_ok=True)
@@ -234,22 +216,24 @@ def make_bundle(params, ctx):
         with tarfile.open(wheels_path, "w:gz") as tf:
             tf.add(wheels_dir, arcname="wheels")
 
-        # ---- RPM 闭包 ----
-        ctx.stage("rpms", "辅助机收集 RPM 依赖闭包", 0)
-        rpms_path, el = collect_rpms(helper, work, ctx)
+        # ---- 依赖闭包（按辅助机 OS 家族：rhel/debian/suse）----
+        ctx.stage("rpms", "辅助机收集依赖闭包", 0)
+        rpms_path, tag, family = collect_rpms(helper, work, ctx)
 
         # ---- 打包 ----
         ctx.stage("pack", "生成 manifest 并打包", 0)
         components = [pg_path, etcd_path, wheels_path, rpms_path]
         manifest = {
-            "pg_version": pg_ver, "etcd_version": etcd_ver, "os_major": f"el{el}",
+            "pg_version": pg_ver, "etcd_version": etcd_ver,
+            "os_family": family, "os_major": tag,
             "python_version": pyver,
             "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "sha256": {os.path.basename(p): sha256_of(p) for p in components},
         }
         with open(os.path.join(work, "manifest.json"), "w", encoding="utf-8") as f:
             json.dump(manifest, f, ensure_ascii=False, indent=2)
-        bundle_name = (f"pg-offline-pg{pg_ver}-etcd{etcd_ver}-el{el}-"
+        # rhel 标签为 el{N}，与历史命名一致；非 rhel 自带家族标签便于辨识
+        bundle_name = (f"pg-offline-pg{pg_ver}-etcd{etcd_ver}-{tag}-"
                        f"{datetime.now().strftime('%Y%m%d')}.tar.gz")
         bundle_path = os.path.join(out_dir, bundle_name)
         with tarfile.open(bundle_path, "w:gz") as tf:

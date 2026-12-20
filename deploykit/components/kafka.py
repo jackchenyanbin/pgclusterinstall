@@ -138,7 +138,7 @@ def render_properties(config, node_id=1, ip=None):
     rf = 3 if cluster else 1
     lines = [
         "# 由 deploykit 生成 · Kafka " + ("集群（KRaft）" if cluster else "单机（KRaft）"),
-        "# 日志保留 30 天 / 总量上限 5GB，kafka-log-clean.timer 每日 03:10 清理",
+        f"# 日志{common.log_policy_text(config)}，kafka-log-clean.timer 每日 03:10 清理",
         f"node.id={node_id}",
         "process.roles=broker,controller",
         f"controller.quorum.voters={_voters(config)}",
@@ -478,7 +478,7 @@ def query_status(config):
         ["监听端口", port], ["控制器端口", CTRL_PORT], ["安装目录", bp],
         ["配置文件", f"{bp}/config/server.properties"], ["数据目录", f"{bp}/data"],
         ["日志目录", f"{bp}/logs"],
-        ["日志清理", "kafka-log-clean.timer（保留 30 天 / 上限 5GB）"]]})
+        ["日志清理", f"kafka-log-clean.timer（{common.log_policy_text(config)}）"]]})
     return out
 
 
@@ -499,7 +499,7 @@ BUNDLE = {
     }],
     "rpms": DEPS,
     "manifest": lambda p: {"kafka_version": p.get("version") or DEFAULT_VERSION},
-    "name": lambda p, el: (f"kafka-offline-{p.get('version') or DEFAULT_VERSION}-el{el}-"
+    "name": lambda p, el: (f"kafka-offline-{p.get('version') or DEFAULT_VERSION}-{el}-"
                            f"{datetime.now().strftime('%Y%m%d')}.tar.gz"),
 }
 

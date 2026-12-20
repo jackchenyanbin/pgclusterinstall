@@ -14,6 +14,7 @@ import getpass
 import socket
 import subprocess
 import re
+import shlex
 import time
 from datetime import datetime
 
@@ -34,11 +35,13 @@ except OSError:
     os.makedirs(LOG_BASE_DIR, exist_ok=True)
 
 from . import context as _ctx
+from . import os_family
 
 # 离线部署开关与逐机凭据表（由引擎在部署前注入）
 OFFLINE = False
 HOST_CREDS = {}
 CONF_OVERRIDES = {}   # 用户编辑的配置段（engine 注入，预览/部署单一数据源）
+LOG_POLICY = {}       # 日志保留策略（engine 注入：keep_days/max_mb，缺省用 pg_impl 默认值）
 # 离线包在目标机的解压目录（offline.prepare_host 建立）
 OFFLINE_DIR = "/soft/pg_offline"
 
@@ -224,6 +227,8 @@ class SSHClient:
         self.password = password
         self.port = port
         self.timeout = timeout
+        # 非 root 账号透明提权（与 pg_impl.SSHClient 同语义）；root 行为不变。
+        self._sudo = user != "root"
         self.ssh = None
         self.sftp = None
         self.log_file = os.path.join(LOG_BASE_DIR, f"{host}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
@@ -251,15 +256,20 @@ class SSHClient:
             return False
 
     def exec_cmd(self, cmd, sudo=False, print_output=True, log_to_file=True, timeout=None):
-        if sudo:
-            cmd = f"echo {self.password} | sudo -S {cmd}"
+        if self._sudo:
+            real_cmd = (f"echo {shlex.quote(self.password)} | "
+                        f"sudo -S -p '' bash -c {shlex.quote(cmd)}")
+        elif sudo:
+            real_cmd = f"echo {shlex.quote(self.password)} | sudo -S {cmd}"
+        else:
+            real_cmd = cmd
         _ctx.check_cancel()
         log_msg = f"\n[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {self.host} CMD: {cmd}\n"
         if log_to_file:
             with open(self.log_file, 'a', encoding='utf-8') as f:
                 f.write(log_msg)
         try:
-            stdin, stdout, stderr = self.ssh.exec_command(cmd, timeout=timeout or self.timeout)
+            stdin, stdout, stderr = self.ssh.exec_command(real_cmd, timeout=timeout or self.timeout)
             stdout_data = stdout.read().decode("utf-8", errors="ignore").strip()
             stderr_data = stderr.read().decode("utf-8", errors="ignore").strip()
             exit_code = stdout.channel.recv_exit_status()
@@ -280,8 +290,18 @@ class SSHClient:
             print(Fore.RED + f"  [FAIL] 本地文件不存在: {local_path}")
             return False
         try:
-            self.exec_cmd(f"mkdir -p {os.path.dirname(remote_path)}", print_output=False)
-            self.sftp.put(local_path, remote_path)
+            if self._sudo:
+                tmp = f"/tmp/.dk-up-{os.getpid()}-{os.path.basename(remote_path)}"
+                self.sftp.put(local_path, tmp)
+                code, _, _ = self.exec_cmd(
+                    f"mkdir -p {shlex.quote(os.path.dirname(remote_path))} "
+                    f"&& mv -f {shlex.quote(tmp)} {shlex.quote(remote_path)}", print_output=False)
+                if code != 0:
+                    print(Fore.RED + f"  [FAIL] 上传 mv 失败 {self.host}:{remote_path}")
+                    return False
+            else:
+                self.exec_cmd(f"mkdir -p {os.path.dirname(remote_path)}", print_output=False)
+                self.sftp.put(local_path, remote_path)
             print(Fore.GREEN + f"  [OK] 已上传 {local_path} -> {self.host}:{remote_path}")
             return True
         except Exception as e:
@@ -317,29 +337,61 @@ def base_env_config(host, ssh_user, ssh_pass, ssh_port,
                     yum_repo_file=DEFAULT_CONFIG["YUM_REPO_FILE"]):
     print(Fore.YELLOW + f"  [STEP] 配置 {host} 基础环境...")
     local_ip = get_local_ip()
-    cmds = [
-        "setenforce 0 >/dev/null 2>&1 || true",
-        "sed -i 's/SELINUX=enforcing/SELINUX=disabled/' /etc/selinux/config >/dev/null 2>&1 || true",
-        "systemctl stop firewalld >/dev/null 2>&1 || true",
-        "systemctl disable firewalld >/dev/null 2>&1 || true",
-    ]
-    # 离线模式：本地 RPM 源已由离线准备阶段建好，不再切换光盘源
-    if not OFFLINE:
-        cmds.append(build_local_repo_cmd(local_repo_mount, yum_repo_file))
     if host == "localhost" or host == local_ip:
-        for cmd in cmds:
-            if os.system(f"{cmd} >/dev/null 2>&1") != 0:
-                print(Fore.RED + f"  [FAIL] 本机命令失败: {cmd[:60]}")
-                return False
+        info = os_family.detect_local()
+        if info and info["family"] == "unknown":
+            print(Fore.RED + f"  [FAIL] 不支持的操作系统: {info['pretty']}")
+            return False
+        if info and info["family"] != "rhel":
+            # debian/suse 本机：与远程分支同语义（无光盘 yum 源逻辑）
+            fam = info["family"]
+            lex = os_family.LocalExec()
+            for cmd in os_family.security_relax_cmds(fam):
+                lex.exec_cmd(cmd)
+            if not OFFLINE:
+                lex.exec_cmd(os_family.refresh_repo_cmd(fam))
+                os_family.install_pkgs(lex, fam, "expect wget lz4 tar")
+        else:
+            cmds = [
+                "setenforce 0 >/dev/null 2>&1 || true",
+                "sed -i 's/SELINUX=enforcing/SELINUX=disabled/' /etc/selinux/config >/dev/null 2>&1 || true",
+            ]
+            # 离线模式：本地 RPM 源已由离线准备阶段建好，不再切换光盘源
+            if not OFFLINE:
+                cmds.append(build_local_repo_cmd(local_repo_mount, yum_repo_file))
+            for cmd in cmds:
+                if os.system(f"{cmd} >/dev/null 2>&1") != 0:
+                    print(Fore.RED + f"  [FAIL] 本机命令失败: {cmd[:60]}")
+                    return False
     else:
         ssh = SSHClient(host, ssh_user, ssh_pass, port=ssh_port)
         if not ssh.connect(): return False
-        for cmd in cmds:
-            code, _, _ = ssh.exec_cmd(cmd, print_output=False)
-            if code != 0:
-                ssh.close()
-                print(Fore.RED + f"  [FAIL] {host} 基础环境配置失败")
-                return False
+        info = os_family.detect(ssh)
+        fam = info["family"]
+        if fam == "unknown":
+            ssh.close()
+            print(Fore.RED + f"  [FAIL] 不支持的操作系统: {info['pretty']}")
+            return False
+        if fam == "rhel":
+            cmds = [
+                "setenforce 0 >/dev/null 2>&1 || true",
+                "sed -i 's/SELINUX=enforcing/SELINUX=disabled/' /etc/selinux/config >/dev/null 2>&1 || true",
+            ]
+            if not OFFLINE:
+                cmds.append(build_local_repo_cmd(local_repo_mount, yum_repo_file))
+            for cmd in cmds:
+                code, _, _ = ssh.exec_cmd(cmd, print_output=False)
+                if code != 0:
+                    ssh.close()
+                    print(Fore.RED + f"  [FAIL] {host} 基础环境配置失败")
+                    return False
+        else:
+            # debian/suse：无光盘 yum 源逻辑（RHEL 专属），放宽安全模块 + 刷新包缓存 + 基础工具
+            for cmd in os_family.security_relax_cmds(fam):
+                ssh.exec_cmd(cmd, print_output=False)
+            if not OFFLINE:
+                ssh.exec_cmd(os_family.refresh_repo_cmd(fam), print_output=False)
+                os_family.install_pkgs(ssh, fam, "expect wget lz4 tar")
         ssh.close()
     print(Fore.GREEN + f"  [OK] {host} 基础环境配置完成")
     return True
@@ -413,9 +465,10 @@ net.core.netdev_max_backlog = 262144
     ssh.exec_cmd(f"grep -q 'postgres' /etc/security/limits.conf || echo '{limits_conf}' >> /etc/security/limits.conf", print_output=False)
     ssh.exec_cmd("sed -i 's/#RemoveIPC=no/RemoveIPC=no/g' /etc/systemd/logind.conf", print_output=False)
     ssh.exec_cmd("systemctl daemon-reload && systemctl restart systemd-logind", print_output=False)
-    for port in firewall_ports:
-        ssh.exec_cmd(f"firewall-cmd --zone=public --add-port={port}/tcp --permanent >/dev/null 2>&1 || true", print_output=False)
-    ssh.exec_cmd("firewall-cmd --reload >/dev/null 2>&1 || true", print_output=False)
+    # 防火墙按 OS 家族分发（rhel/suse firewalld，debian ufw）
+    fam = os_family.detect(ssh)["family"]
+    for cmd in os_family.firewall_open_cmds(fam, firewall_ports):
+        ssh.exec_cmd(cmd, print_output=False)
     ssh.close()
     print(Fore.GREEN + f"  [OK] {host} 系统参数优化完成")
     return True
@@ -425,20 +478,21 @@ def install_pg_deps(host, ssh_user, ssh_pass, ssh_port, soft_dir=DEFAULT_CONFIG[
     ssh = SSHClient(host, ssh_user, ssh_pass, port=ssh_port)
     if not ssh.connect(): return False
     ssh.exec_cmd(f"mkdir -p {soft_dir}", print_output=False)
-    # 按发行版主版本号选择依赖包列表，并用 --skip-broken 忽略不存在的包名
-    _, rel_ver, _ = ssh.exec_cmd(". /etc/os-release 2>/dev/null; echo ${VERSION_ID%%.*}", print_output=False)
-    try:
-        major = int(rel_ver.strip())
-    except ValueError:
-        major = 0
-    deps = DEFAULT_CONFIG["PG_COMPILE_DEPS"] if major and major <= 7 else PG_COMPILE_DEPS_EL8
-    # 离线模式：依赖已由离线准备阶段从本地 RPM 源安装，此处仅校验工具链
+    # 按 OS 家族选择依赖包列表（rhel 保留 EL7/EL8+ 区分，deb/suse 自动映射包名）
+    info = os_family.detect(ssh)
+    fam = info["family"]
+    if fam == "unknown":
+        ssh.close()
+        print(Fore.RED + f"  [FAIL] 不支持的操作系统: {info['pretty']}")
+        return False
+    deps = os_family.pg_compile_deps(fam, info["major"])
+    # 离线模式：依赖已由离线准备阶段从本地包源安装，此处仅校验工具链
     if not OFFLINE:
-        ssh.exec_cmd(f"yum install -y --skip-broken {deps} >/dev/null 2>&1", print_output=False)
+        os_family.install_pkgs(ssh, fam, deps)
     code, _, _ = ssh.exec_cmd("gcc --version >/dev/null 2>&1 && make --version >/dev/null 2>&1", print_output=False)
     if code != 0:
         ssh.close()
-        print(Fore.RED + f"  [FAIL] {host} 编译依赖安装失败（gcc/make 缺失），请检查 yum 源是否可用")
+        print(Fore.RED + f"  [FAIL] {host} 编译依赖安装失败（gcc/make 缺失），请检查系统包源是否可用")
         return False
     ssh.close()
     print(Fore.GREEN + f"  [OK] {host} PG依赖包安装完成")
@@ -451,7 +505,8 @@ def create_pg_user_and_dir(host, ssh_user, ssh_pass, ssh_port,
     print(Fore.YELLOW + f"  [STEP] 创建 {host} PG用户和目录...")
     ssh = SSHClient(host, ssh_user, ssh_pass, port=ssh_port)
     if not ssh.connect(): return False
-    ssh.exec_cmd(f"id {pg_user} >/dev/null 2>&1 || (groupadd {pg_user} && useradd -g {pg_user} {pg_user} && echo '{pg_pass}' | passwd --stdin {pg_user})", print_output=False)
+    # chpasswd 三家族通用，RHEL 上与原 passwd --stdin 等价
+    ssh.exec_cmd(os_family.create_user_cmd(pg_user, pg_pass), print_output=False)
     dirs = [f"{pg_base_path}/data", f"{pg_base_path}/pg_archive", f"{pg_base_path}/pg_backup",
             f"{pg_base_path}/scripts", f"{pg_base_path}/tmp"]
     for d in dirs:
@@ -500,6 +555,10 @@ def compile_install_pg(host, ssh_user, ssh_pass, ssh_port, pg_install_package,
 
     configure_cmd = f"cd {src_dir} && ./configure --prefix={pg_home} --with-pgport={pg_port} --with-openssl --with-perl --with-python --with-blocksize=32 --with-readline --with-libxml --with-libxslt"
     code, tail = run_build(configure_cmd, "pg_build_configure.log")
+    # 多节点并发编译时 configure 偶发非零退出（SSH/exec 抖动，日志实际已完整收尾）：与 make 同策略重试一次
+    if code != 0:
+        print(Fore.YELLOW + "  [WARN] PG配置返回非零，重试一次...")
+        code, tail = run_build(configure_cmd, "pg_build_configure_retry.log")
     if code != 0:
         ssh.close()
         print(Fore.RED + f"  [FAIL] PG配置失败: {tail}")
@@ -731,8 +790,12 @@ def verify_etcd_cluster(cluster_nodes, ssh_user, ssh_pass, ssh_port, etcd_client
 # ============================================================
 # Patroni 安装与配置
 # ============================================================
-def render_patroni_params(cluster_nodes, archive_path="/pgdb/pg_archive"):
+def render_patroni_params(cluster_nodes, archive_path="/pgdb/pg_archive",
+                          keep_days=None, max_mb=None):
     """渲染 patroni.yml 的 PG 参数段（bootstrap.dcs.postgresql.parameters 内容）。"""
+    from . import pg_impl
+    keep = int(keep_days or LOG_POLICY.get("keep_days") or pg_impl.LOG_KEEP_DAYS)
+    cap = int(max_mb or LOG_POLICY.get("max_mb") or pg_impl.LOG_MAX_MB)
     names = ",".join(n["name"] for n in cluster_nodes)
     params = {
         "listen_addresses": '"*"',
@@ -776,7 +839,7 @@ def render_patroni_params(cluster_nodes, archive_path="/pgdb/pg_archive"):
     }
     lines = ["# pgdeploy PG 参数段（合入 patroni.yml 的 bootstrap.dcs.postgresql.parameters）",
              "# 此段由 Patroni 统一下发，最终写入各节点的 postgresql.conf（直接改文件会被覆盖）",
-             "# 日志清理：保留 30 天、总量上限 5GB（pg-log-clean.timer 每日 03:10 自动执行）",
+             f"# 日志清理：保留 {keep} 天、总量上限 {cap}MB（pg-log-clean.timer 每日 03:10 自动执行）",
              "# 字符串值请加引号（尤其纯数字密码/开关量）；节点名/IP 由系统自动生成无需填写"]
     lines += [f"{k}: {v}" for k, v in params.items()]
     return "\n".join(lines) + "\n"
@@ -800,8 +863,20 @@ def install_patroni(host, ssh_user, ssh_pass, ssh_port):
     if not ssh.connect():
         return False
 
-    # 确保 pip3 可用（离线模式下来自本地 RPM 源）
-    ssh.exec_cmd("yum install -y python3-pip python3-devel >/dev/null 2>&1 || true", print_output=False)
+    fam = os_family.detect(ssh)["family"]
+
+    # 确保 pip 可用（离线模式下来自本地包源；deb 需 python3-dev/python3-venv）
+    os_family.install_pkgs(ssh, fam, os_family.pip_prereqs(fam))
+    # openSUSE 无 pip3 脚本（用 python3 -m pip）；若仍不可用则 ensurepip 引导
+    PIP = os_family.pip_cmd(fam)
+    if ssh.exec_cmd(f"{PIP} --version", print_output=False, timeout=30)[0] != 0:
+        ssh.exec_cmd("python3 -m ensurepip --upgrade >/dev/null 2>&1 || true", print_output=False, timeout=120)
+
+    # debian 系 PEP 668：仅存在 EXTERNALLY-MANAGED 标记时加 --break-system-packages
+    # （pip 23.0+ 才有该选项，Ubuntu 22.04 等旧 pip 无标记也不能加）
+    # flags 放在包名之后，保持下方 "pip3 install 'patroni" 子串判断与 RHEL 命令不变
+    flag = os_family.pip_install_flags(fam, ssh)
+    flag = (" " + flag) if flag else ""
 
     # 安装 Patroni 和 psycopg2：离线用本地 wheels，在线用国内镜像+默认源兑底
     if OFFLINE:
@@ -809,15 +884,15 @@ def install_patroni(host, ssh_user, ssh_pass, ssh_port):
         # 先装 wheel/setuptools，EL10 系统 setuptools 缺 bdist_wheel 命令
         wf = f"--no-index --no-build-isolation --find-links={OFFLINE_DIR}/wheels"
         install_cmds = [
-            f"pip3 install --no-index --find-links={OFFLINE_DIR}/wheels wheel setuptools",
-            f"pip3 install {wf} 'patroni[etcd]' psycopg2-binary",
+            f"{PIP} install --no-index --find-links={OFFLINE_DIR}/wheels wheel setuptools{flag}",
+            f"{PIP} install {wf} 'patroni[etcd]' psycopg2-binary{flag}",
         ]
     else:
         wf = ""
         install_cmds = [
-            "pip3 install --upgrade pip -i https://pypi.tuna.tsinghua.edu.cn/simple 2>/dev/null",
-            "pip3 install 'patroni[etcd]' -i https://pypi.tuna.tsinghua.edu.cn/simple",
-            "pip3 install psycopg2-binary -i https://pypi.tuna.tsinghua.edu.cn/simple",
+            f"{PIP} install --upgrade pip{flag} -i https://pypi.tuna.tsinghua.edu.cn/simple 2>/dev/null",
+            f"{PIP} install 'patroni[etcd]'{flag} -i https://pypi.tuna.tsinghua.edu.cn/simple",
+            f"{PIP} install psycopg2-binary{flag} -i https://pypi.tuna.tsinghua.edu.cn/simple",
         ]
     for cmd in install_cmds:
         code, _, err = ssh.exec_cmd(cmd, print_output=False)
@@ -825,7 +900,7 @@ def install_patroni(host, ssh_user, ssh_pass, ssh_port):
             ssh.close()
             print(Fore.RED + f"  [FAIL] 离线安装 Patroni 失败（wheels 不全或 python 版本不匹配）: {err[:200]}")
             return False
-        if code != 0 and "pip3 install 'patroni" in cmd:
+        if code != 0 and "install 'patroni" in cmd:
             # 尝试使用默认源
             print(Fore.YELLOW + f"  [WARN] 国内镜像安装失败，尝试默认源...")
             code, _, err = ssh.exec_cmd(cmd.replace("-i https://pypi.tuna.tsinghua.edu.cn/simple", ""), print_output=False)
@@ -840,11 +915,11 @@ def install_patroni(host, ssh_user, ssh_pass, ssh_port):
     if code != 0:
         print(Fore.YELLOW + "  [WARN] patroni 命令缺失，强制重装以生成可执行文件...")
         if OFFLINE:
-            ssh.exec_cmd(f"pip3 install --force-reinstall --no-deps {wf} 'patroni[etcd]'", print_output=False)
+            ssh.exec_cmd(f"{PIP} install --force-reinstall --no-deps {wf} 'patroni[etcd]'{flag}", print_output=False)
         else:
             ssh.exec_cmd(
-                "pip3 install --force-reinstall --no-deps 'patroni[etcd]' -i https://pypi.tuna.tsinghua.edu.cn/simple 2>/dev/null "
-                "|| pip3 install --force-reinstall --no-deps 'patroni[etcd]' 2>/dev/null",
+                f"{PIP} install --force-reinstall --no-deps 'patroni[etcd]'{flag} -i https://pypi.tuna.tsinghua.edu.cn/simple 2>/dev/null "
+                f"|| {PIP} install --force-reinstall --no-deps 'patroni[etcd]'{flag} 2>/dev/null",
                 print_output=False
             )
 
@@ -854,9 +929,9 @@ def install_patroni(host, ssh_user, ssh_pass, ssh_port):
         # psycopg2-binary 可能安装失败，尝试补装
         print(Fore.YELLOW + "  [WARN] psycopg2 未就绪，尝试补装...")
         if OFFLINE:
-            ssh.exec_cmd(f"pip3 install {wf} psycopg2-binary", print_output=False)
+            ssh.exec_cmd(f"{PIP} install {wf} psycopg2-binary{flag}", print_output=False)
         else:
-            ssh.exec_cmd("pip3 install psycopg2-binary -i https://pypi.tuna.tsinghua.edu.cn/simple 2>/dev/null || pip3 install psycopg2-binary 2>/dev/null", print_output=False)
+            ssh.exec_cmd(f"{PIP} install psycopg2-binary{flag} -i https://pypi.tuna.tsinghua.edu.cn/simple 2>/dev/null || {PIP} install psycopg2-binary{flag} 2>/dev/null", print_output=False)
         code2, _, _ = ssh.exec_cmd("python3 -c 'import psycopg2' 2>/dev/null", print_output=False)
         if code2 != 0:
             ssh.close()

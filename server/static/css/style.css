@@ -135,6 +135,7 @@ button:disabled { opacity: .55; cursor: not-allowed; }
 .bar-in.fail { background: #f87171; }
 .host-chips { margin-top: 12px; }
 .host-chips .chip em { font-style: normal; color: var(--muted); }
+.eta-hint { margin: -4px 0 10px; }
 .host-pending { background: #eef2f7; }
 .host-running { background: #dbeafe; color: var(--blue); }
 .host-ok { background: #dcfce7; color: var(--ok); }
@@ -224,7 +225,7 @@ button:disabled { opacity: .55; cursor: not-allowed; }
   border-radius: 6px; cursor: pointer; color: var(--muted); font-size: 14px; line-height: 1; }
 .tab-tool-btn:hover { color: var(--blue); border-color: var(--blue); }
 .tabbar-menu-wrap { position: relative; }
-.tab-menu { display: none; position: absolute; right: 0; top: 32px; z-index: 60; min-width: 200px;
+.tab-menu { display: none; position: absolute; right: 0; top: 32px; z-index: 60; min-width: 236px;
   background: var(--card); border: 1px solid var(--line); border-radius: 8px;
   box-shadow: 0 8px 24px rgba(15,23,42,.12); padding: 6px; }
 .tab-menu.show { display: block; }
@@ -236,11 +237,48 @@ button:disabled { opacity: .55; cursor: not-allowed; }
 .tab-menu-item .mi { width: 14px; text-align: center; font-style: normal; }
 .tab-menu-sep { height: 1px; background: var(--line); margin: 5px 4px; }
 .tab-max-row { display: flex; align-items: center; gap: 6px; padding: 6px 10px; font-size: 12.5px; color: var(--text); }
-.tab-max-row input { width: 64px; padding: 3px 6px; border: 1px solid var(--line); border-radius: 6px; font-size: 12px; }
-.tab-max-save { border: 1px solid var(--blue); color: var(--blue); background: transparent;
-  border-radius: 6px; padding: 3px 10px; font-size: 12px; cursor: pointer; }
+/* 标签/输入框/保存按钮均不收缩不换行：窄菜单下曾被 flex 压缩成竖排两行（堆叠） */
+.tab-max-row span { flex: 0 0 auto; white-space: nowrap; }
+.tab-max-row input { flex: 0 0 64px; width: 64px; padding: 3px 6px; border: 1px solid var(--line); border-radius: 6px; font-size: 12px; }
+.tab-max-save { flex: 0 0 auto; white-space: nowrap; height: 26px; line-height: 1; padding: 0 10px;
+  border: 1px solid var(--blue); color: var(--blue); background: transparent;
+  border-radius: 6px; font-size: 12px; cursor: pointer; }
 .tab-max-save:hover { background: var(--blue); color: #fff; }
 .tab-max-hint { padding: 2px 10px 6px; font-size: 11.5px; color: var(--muted); }
 .tab-ctx { display: none; position: fixed; z-index: 2000; min-width: 170px; background: var(--card);
   border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 24px rgba(15,23,42,.16); padding: 6px; }
 .tab-ctx.show { display: block; }
+
+/* ============ 系统调优（sysctl-tune 场景化内核调优） ============ */
+.tune-opts { grid-template-columns: repeat(2, 1fr); margin-bottom: 12px; }
+.tune-opts .src-card b { font-size: 13px; }
+.tune-opts .src-card span.warn-text { color: var(--warn, #b45309); }
+.tune-steps { margin: 6px 0 10px; padding-left: 22px; font-size: 13px; line-height: 1.9; }
+.tune-reco { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0;
+  padding: 10px 12px; border: 1px dashed var(--line); border-radius: 8px; font-size: 13px; }
+.tune-risk { margin: 10px 0; padding: 10px 12px; background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; }
+/* 可编辑参数清单：行内取值输入/删除划线/新增行/风险二次确认勾选 */
+.tune-edit input { width: 240px; max-width: 100%; }
+.tune-edit .tune-row-risk { display: block; margin-top: 4px; }
+.tune-row-del td { opacity: .55; }
+.tune-row-del td.mono { text-decoration: line-through; }
+.tune-add { margin-top: 10px; }
+.tune-add input { width: 280px; }
+.tune-add input + input { width: 220px; }
+.tune-risk-ack { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
+.tune-risk-ack input { width: auto; }
+/* 分组分段清单：分组标题行（点击折叠/展开）/过滤输入/备份与配置文件路径块 */
+.tune-group-row td { background: #f1f5f9; cursor: pointer; font-size: 13px; padding: 6px 10px; }
+.tune-group-row b { margin-right: 8px; }
+.tune-group-row small { color: var(--muted); font-weight: normal; }
+.tune-caret { display: inline-block; width: 14px; color: var(--muted); }
+.tune-filter { width: 240px; }
+.tune-paths { margin: 8px 0; padding: 8px 12px; background: #f8fafc;
+  border: 1px solid var(--line); border-radius: 8px; }
+.tune-paths p { margin: 3px 0; }
+
+/* 输入框通用清除按钮：单例浮动层（app.js initInputClear 定位），高于弹窗 z-index */
+.input-clear { position: fixed; z-index: 3000; display: none; width: 18px; height: 18px;
+  padding: 0; border: none; border-radius: 50%; background: #94a3b8; color: #fff;
+  font-size: 14px; line-height: 18px; text-align: center; cursor: pointer; }
+.input-clear:hover { background: #64748b; }

@@ -105,6 +105,8 @@ a_gui = Analysis(['desktop.py'],
                  pathex=['.', 'aidbm'],
                  binaries=[],
                  datas=[('server/static', 'server/static'),
+                        # 系统调优脚本（随包分发到目标机执行，LF 原文）
+                        ('deploykit/scripts', 'deploykit/scripts'),
                         # 冻结包内 Flask root_path = 解包根，模板/静态需落在根目录
                         ('aidbm/templates', 'templates'),
                         ('aidbm/static', 'static'),

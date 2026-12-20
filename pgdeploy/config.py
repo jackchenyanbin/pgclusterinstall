@@ -16,6 +16,49 @@ MODE_DEFAULTS = {
            "ETCD_PEER_PORT": 2380, "PATRONI_API_PORT": 8008},
 }
 
+# 连接池默认值：pool_enabled 默认关（=原安装行为零变化）。
+# 同时支持 PgCat（默认）与 PgBouncer，两套参数取交集统一暴露，
+# 各 pooler 专有项在渲染时按需映射，未识别项忽略。
+POOL_DEFAULTS = {
+    "POOL_ENABLED": False,
+    "POOL_TYPE": "pgcat",          # pgcat | pgbouncer
+    "POOL_PORT": 6432,             # pooler 监听端口
+    "POOL_MODE": "transaction",    # transaction | session（连接复用策略）
+    "POOL_SIZE": 20,               # 后端连接池大小（pgcat pools.*.pool_size / pgbouncer default_pool_size）
+    "POOL_MIN_SIZE": 0,            # 最小空闲后端连接（仅 pgbouncer min_pool_size）
+    "POOL_MAX_CLIENT": 1000,       # 最大客户端连接（仅 pgbouncer max_client_conn）
+    "POOL_CONNECT_TIMEOUT": 5000,  # 建立后端连接超时（ms）
+    "POOL_IDLE_TIMEOUT": 30000,    # 空闲客户端连接回收超时（ms）
+    "POOL_QUERY_TIMEOUT": 0,       # 查询超时（ms，0=不限制）
+    "POOL_BAN_TIME": 60,           # 后端故障节点禁用时长（秒，pgcat ban_time）
+    "POOL_DEFAULT_ROLE": "primary",  # primary | replica（仅 pgcat default_role）
+    "POOL_AUTO_SIZE": False,     # True=部署时按目标机 CPU 核数自动计算 POOL_SIZE（逐机探测）
+    "POOL_PACKAGE": "",            # pgcat 静态二进制本地路径（控制端缓存/上传，可选）
+}
+POOL_TYPES = ("pgcat", "pgbouncer")
+POOL_MODES = ("transaction", "session")
+POOL_ROLES = ("primary", "replica")
+
+
+def _pos_int(name, v):
+    try:
+        return max(0, int(v))
+    except (TypeError, ValueError):
+        raise ValueError(f"连接池参数 {name} 必须是整数: {v!r}")
+
+
+def _truthy(v):
+    """布尔兼容：接受 bool True，或 select 选项文本（以“是”开头）/1/true/yes/on。"""
+    if isinstance(v, bool):
+        return v
+    s = str(v or "").strip().lower()
+    return s in ("1", "true", "yes", "on", "是") or str(v or "").startswith("是")
+
+
+def _pool_enabled(params):
+    """启用判断：兼容布尔 True 与 select 选项文本（以“是”开头）。"""
+    return _truthy(params.get("pool_enabled"))
+
 
 def build_config(mode, params):
     """把界面/CLI 传入的扁平参数合并为引擎配置字典。
@@ -51,7 +94,17 @@ def build_config(mode, params):
         "REPLICATOR_PASS": params.get("replicator_pass") or "",
         "PG_VERSION": params.get("pg_version") or "16.16",
         "PG_INSTALL_PACKAGE": params.get("pg_package") or "",
+        # 日志保留策略（表单可自定义，缺省 7 天/1024MB）
+        "LOG_KEEP_DAYS": int(params.get("log_keep_days") or pg_impl.LOG_KEEP_DAYS),
+        "LOG_MAX_MB": int(params.get("log_max_mb") or pg_impl.LOG_MAX_MB),
     })
+    # 防火墙保持启用：自定义 PG 端口与逐机 SSH 端口必须一并放行，
+    # 否则 firewalld 运行中时跨节点复制/自定义端口访问被拦
+    ports = list(base["FIREWALL_PORTS"])
+    for p in [base["PG_PORT"]] + [int(h.get("ssh_port") or 22) for h in hosts]:
+        if p not in ports:
+            ports.append(p)
+    base["FIREWALL_PORTS"] = ports
     if params.get("pg_base_path"):
         bp = params["pg_base_path"].rstrip("/")
         base.update({"PG_BASE_PATH": bp, "PG_DATA_PATH": f"{bp}/data",
@@ -92,7 +145,53 @@ def build_config(mode, params):
     base["_OFFLINE"] = bool(params.get("offline_bundle"))
     base["_OFFLINE_BUNDLE"] = params.get("offline_bundle") or ""
     base["CONF_OVERRIDES"] = params.get("conf_overrides") or {}
+
+    # 连接池：未启用时保持原行为（POOL_ENABLED=False，不开端口、不安装）
+    base.update(POOL_DEFAULTS)
+    if _pool_enabled(params):
+        base["POOL_ENABLED"] = True
+        base["POOL_TYPE"] = (params.get("pool_type") or POOL_DEFAULTS["POOL_TYPE"]).strip().lower()
+        base["POOL_PORT"] = _pos_int("pool_port", params.get("pool_port") or POOL_DEFAULTS["POOL_PORT"])
+        base["POOL_MODE"] = (params.get("pool_mode") or POOL_DEFAULTS["POOL_MODE"]).strip().lower()
+        base["POOL_SIZE"] = _pos_int("pool_size", params.get("pool_size") or POOL_DEFAULTS["POOL_SIZE"])
+        base["POOL_MIN_SIZE"] = _pos_int("pool_min_size", params.get("pool_min_size") or 0)
+        base["POOL_MAX_CLIENT"] = _pos_int("pool_max_client", params.get("pool_max_client") or POOL_DEFAULTS["POOL_MAX_CLIENT"])
+        base["POOL_CONNECT_TIMEOUT"] = _pos_int("pool_connect_timeout", params.get("pool_connect_timeout") or POOL_DEFAULTS["POOL_CONNECT_TIMEOUT"])
+        base["POOL_IDLE_TIMEOUT"] = _pos_int("pool_idle_timeout", params.get("pool_idle_timeout") or POOL_DEFAULTS["POOL_IDLE_TIMEOUT"])
+        base["POOL_QUERY_TIMEOUT"] = _pos_int("pool_query_timeout", params.get("pool_query_timeout") or 0)
+        base["POOL_BAN_TIME"] = _pos_int("pool_ban_time", params.get("pool_ban_time") or POOL_DEFAULTS["POOL_BAN_TIME"])
+        base["POOL_DEFAULT_ROLE"] = (params.get("pool_default_role") or POOL_DEFAULTS["POOL_DEFAULT_ROLE"]).strip().lower()
+        base["POOL_AUTO_SIZE"] = _truthy(params.get("pool_auto_size"))
+        base["POOL_PACKAGE"] = params.get("pool_package") or ""
+        ok, msg = validate_pool(base)
+        if not ok:
+            raise ValueError(msg)
+        if base["POOL_PORT"] not in base["FIREWALL_PORTS"]:
+            base["FIREWALL_PORTS"] = base["FIREWALL_PORTS"] + [base["POOL_PORT"]]
     return base
+
+
+def validate_pool(config):
+    """启用连接池时的参数校验，返回 (ok, msg)；不通过在 build_config 内抛 ValueError。"""
+    if config["POOL_TYPE"] not in POOL_TYPES:
+        return False, f"连接池类型仅支持 {'/'.join(POOL_TYPES)}: {config['POOL_TYPE']!r}"
+    if not (1 <= config["POOL_PORT"] <= 65535):
+        return False, f"连接池端口需在 1~65535: {config['POOL_PORT']}"
+    if config["POOL_MODE"] not in POOL_MODES:
+        return False, f"连接池模式仅支持 {'/'.join(POOL_MODES)}: {config['POOL_MODE']!r}"
+    if config["POOL_DEFAULT_ROLE"] not in POOL_ROLES:
+        return False, f"默认路由角色仅支持 {'/'.join(POOL_ROLES)}: {config['POOL_DEFAULT_ROLE']!r}"
+    if config["POOL_SIZE"] < 1:
+        return False, "后端连接池大小（pool_size）需 ≥ 1"
+    if config["POOL_TYPE"] == "pgbouncer" and config["POOL_MAX_CLIENT"] < config["POOL_SIZE"]:
+        return False, (f"最大客户端连接数（{config['POOL_MAX_CLIENT']}）不应小于"
+                       f"后端连接池大小（{config['POOL_SIZE']}）")
+    # 与已有服务端口避让：PG 主端口、HA 集群端口、SSH
+    clash = {config.get("PG_PORT"), config.get("ETCD_CLIENT_PORT"), config.get("ETCD_PEER_PORT"),
+             config.get("PATRONI_API_PORT"), config.get("SSH_PORT")}
+    if config["POOL_PORT"] in clash:
+        return False, f"连接池端口 {config['POOL_PORT']} 与已有服务端口冲突（PG/etcd/Patroni/SSH）"
+    return True, ""
 
 
 def validate_overrides(mode, overrides):

@@ -22,7 +22,7 @@ KEY = "opengauss"
 RUN_USER = "omm"
 REMOTE_USER = "dkadmin"
 DEFAULT_VERSION = "5.0.0"
-DEPS = "libnsl bzip2 glibc-langpack-en tar wget cpio"
+DEPS = "libnsl libaio bzip2 glibc-langpack-en tar wget cpio rpm2cpio"
 TOOL_CHECK = ("ldconfig -p | grep -q libnsl.so.1 && command -v bzip2 >/dev/null 2>&1 "
               "&& command -v cpio >/dev/null 2>&1 && tar --version >/dev/null 2>&1")
 # EL10 无旧 so 版本：仅在缺失时建兼容软链（卸载按软链清理，不动真实库文件）
@@ -31,6 +31,11 @@ COMPAT_LINKS = ("/usr/lib64/libreadline.so.6", "/usr/lib64/libtinfo.so.5",
 # openssl 1.0 兼容库来源（EL7 vault rpm，仅解包提取 so.10 入私有 lib，不安装）
 SSL10_RPM_NAME = "openssl-libs-1.0.2k-26.el7_9.x86_64.rpm"
 SSL10_URL = f"https://mirrors.aliyun.com/centos-vault/7.9.2009/updates/x86_64/Packages/{SSL10_RPM_NAME}"
+# libnsl.so.1 兼容库来源（EL8 vault rpm）：openSUSE Tumbleweed 仅提供 libnsl3/libnsl.so.3
+# （独立 libnsl 工程，ABI 与 openGauss 所需经典 Sun RPC libnsl.so.1 不兼容，find 全盘无 so.1）。
+# 与 openssl10 同策略，仅 suse 分支从 EL8 rpm 解包真实 libnsl.so.1 入私有 lib，不动系统库。
+NSS_RPM_NAME = "libnsl-2.28-164.el8.x86_64.rpm"
+NSS_URL = f"https://mirrors.aliyun.com/centos-vault/8.5.2111/BaseOS/x86_64/os/Packages/{NSS_RPM_NAME}"
 
 FORM = [
     {"key": "version", "label": "openGauss 版本", "type": "text", "default": DEFAULT_VERSION,
@@ -276,23 +281,64 @@ def _install_pkg(ssh, config):
 
 
 def _compat_libs(ssh, config, ssl10_rpm):
-    """Rocky 10 兼容：旧 so 软链（仅缺失时建）+ openssl10 私有 lib + ldd 全量校验。"""
+    """新系统兼容：旧 so 软链（仅缺失时建）+ openssl10 私有 lib + ldd 全量校验。
+
+    rhel 保持 /usr/lib64 系统软链历史行为；debian 多架构目录无 /usr/lib64，
+    改在私有 {bp}/lib 建链（unit/gs 命令均带 LD_LIBRARY_PATH={bp}/lib）。
+    存在性判断统一 test -e（跟随软链），避免悬空链接被误判为已有旧库。
+    """
     bp = config["prefix"]
-    ok, msg = common.run_cmds(ssh, [
-        # readline.so.6 / tinfo.so.5 / ncurses.so.5 → 系统现有新版（仅软链）
-        "for p in readline:8:6 tinfo:6:5 ncurses:6:5; do n=${p%%:*}; r=${p#*:}; "
-        "new=${r%%:*}; old=${r##*:}; "
-        "test ! -e /usr/lib64/lib$n.so.$old && "
-        "ln -s /usr/lib64/lib$n.so.$new /usr/lib64/lib$n.so.$old; done; true",
+    family = common.os_family.detect(ssh)["family"]
+    dirs = "/usr/lib64 /usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu"
+    cmds = []
+    if family == "rhel":
+        # readline.so.6 / tinfo.so.5 / ncurses.so.5 → 系统现有新版（仅软链，rhel 路径）
+        cmds.append(
+            "for p in readline:8:6 tinfo:6:5 ncurses:6:5; do n=${p%%:*}; r=${p#*:}; "
+            "new=${r%%:*}; old=${r##*:}; "
+            "test ! -e /usr/lib64/lib$n.so.$old && "
+            "ln -s /usr/lib64/lib$n.so.$new /usr/lib64/lib$n.so.$old; done; true")
+    cmds += [
+        # debian/通用：系统无旧 so 时在私有 lib 建链（多架构目录搜索，不动系统库）
+        f"for p in readline:8:6 tinfo:6:5 ncurses:6:5 nsl:2:1; do n=${{p%%:*}}; r=${{p#*:}}; "
+        f"new=${{r%%:*}}; old=${{r##*:}}; have=; "
+        f"for d in {dirs}; do [ -e \"$d/lib$n.so.$old\" ] && have=1 && break; done; "
+        f"if [ -z \"$have\" ] && [ ! -e {bp}/lib/lib$n.so.$old ]; then src=; "
+        f"for d in {dirs}; do for f in \"$d\"/lib$n.so.$new*; do "
+        f"[ -e \"$f\" ] && src=\"$f\" && break 2; done; done; "
+        f"if [ -n \"$src\" ]; then ln -sf \"$src\" {bp}/lib/lib$n.so.$old; fi; fi; done; true",
+        # libaio：Ubuntu 24.04+ t64 仅提供 libaio.so.1t64
+        f"have=; for d in {dirs}; do [ -e \"$d/libaio.so.1\" ] && have=1 && break; done; "
+        f"if [ -z \"$have\" ]; then src=; "
+        f"for d in {dirs}; do for f in \"$d\"/libaio.so.1*; do "
+        f"[ -e \"$f\" ] && src=\"$f\" && break 2; done; done; "
+        f"if [ -n \"$src\" ]; then ln -sf \"$src\" {bp}/lib/libaio.so.1; fi; fi; true",
+        # gs_initdb 需 en_US.UTF8 locale（Ubuntu 最小安装可能未生成）
+        "command -v locale-gen >/dev/null 2>&1 && locale-gen en_US.UTF-8 || true",
         # openssl 1.0：rpm 解包提取实体 so.10 入私有 lib（cp -L 解引用，不动系统 openssl3）
         f"rm -rf /tmp/opengauss-ssl10 && mkdir -p /tmp/opengauss-ssl10 && "
         f"cd /tmp/opengauss-ssl10 && rpm2cpio {ssl10_rpm} | cpio -idm --quiet",
         f"cp -L /tmp/opengauss-ssl10/usr/lib64/libssl.so.10 {bp}/lib/libssl.so.10",
         f"cp -L /tmp/opengauss-ssl10/usr/lib64/libcrypto.so.10 {bp}/lib/libcrypto.so.10",
         "rm -rf /tmp/opengauss-ssl10",
-        f"LD_LIBRARY_PATH={bp}/lib ldd {bp}/bin/gaussdb 2>/dev/null | grep -q 'not found' && exit 1 || exit 0",
-    ], timeout=600)
-    return ok, msg or "openGauss 兼容库处理失败（readline/tinfo/ncurses/openssl10）"
+    ]
+    # suse：openSUSE 无 libnsl.so.1（仅提供 ABI 不兼容的 libnsl.so.3），软链循环取不到 src，
+    # 从 EL8 libnsl rpm 解包真实 libnsl.so.1 入私有 lib（同 openssl10 策略，不动系统库）。
+    if family == "suse":
+        nsl_rpm = "/tmp/opengauss-nsl.rpm"
+        ok, msg = common.download(ssh, NSS_URL, nsl_rpm)
+        if not ok:
+            return False, f"libnsl 兼容 rpm 下载失败（centos-vault 不可达）: {msg}"
+        cmds += [
+            f"rm -rf /tmp/opengauss-nsl && mkdir -p /tmp/opengauss-nsl && "
+            f"cd /tmp/opengauss-nsl && rpm2cpio {nsl_rpm} | cpio -idm --quiet",
+            f"cp -L /tmp/opengauss-nsl/lib64/libnsl.so.1 {bp}/lib/libnsl.so.1",
+            "rm -rf /tmp/opengauss-nsl /tmp/opengauss-nsl.rpm",
+        ]
+    cmds.append(
+        f"LD_LIBRARY_PATH={bp}/lib ldd {bp}/bin/gaussdb 2>/dev/null | grep -q 'not found' && exit 1 || exit 0")
+    ok, msg = common.run_cmds(ssh, cmds, timeout=600)
+    return ok, msg or "openGauss 兼容库处理失败（readline/tinfo/ncurses/openssl10/libnsl）"
 
 
 def _apply_conf(ssh, config):
@@ -471,7 +517,8 @@ def query_status(config):
         ["监听端口", port], ["安装目录（GAUSSHOME）", bp],
         ["数据目录", f"{bp}/data"], ["日志目录", f"{bp}/logs"],
         ["运行用户", RUN_USER], ["远程用户", f"{REMOTE_USER}（SYSADMIN，TCP sha256）"],
-        ["日志清理", "opengauss-log-clean.timer（保留 30 天 / 上限 5GB）"]]})
+        ["日志清理", f"opengauss-log-clean.timer（保留 {int(config.get('log_keep_days') or common.LOG_KEEP_DAYS)} 天 / "
+                   f"上限 {int(config.get('log_max_mb') or common.LOG_MAX_MB)}MB）"]]})
     return out
 
 
@@ -498,7 +545,7 @@ BUNDLE = {
     ],
     "rpms": DEPS,
     "manifest": lambda p: {"opengauss_version": p.get("version") or DEFAULT_VERSION},
-    "name": lambda p, el: (f"opengauss-offline-{p.get('version') or DEFAULT_VERSION}-el{el}-"
+    "name": lambda p, el: (f"opengauss-offline-{p.get('version') or DEFAULT_VERSION}-{el}-"
                            f"{datetime.now().strftime('%Y%m%d')}.tar.gz"),
 }
 

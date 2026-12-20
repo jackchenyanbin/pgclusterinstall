@@ -335,7 +335,7 @@ BUNDLE = {
     "rpms": "tar",
     "manifest": lambda p: {"jdk_version": VERSIONS[str(p.get("version") or DEFAULT_MAJOR)]},
     "name": lambda p, el: (f"jdk-offline-{VERSIONS[str(p.get('version') or DEFAULT_MAJOR)]}-"
-                           f"el{el}-{datetime.now().strftime('%Y%m%d')}.tar.gz"),
+                           f"{el}-{datetime.now().strftime('%Y%m%d')}.tar.gz"),
 }
 
 SPEC = {

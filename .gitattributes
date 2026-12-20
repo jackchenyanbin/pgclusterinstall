@@ -1,0 +1,2 @@
+# 下发到 Linux 目标机执行的脚本必须保持 LF（Windows 检出也不转 CRLF）
+deploykit/scripts/*.sh text eol=lf

@@ -301,11 +301,43 @@ LOGIN_NEXT_SCRIPT = (
     '})();</script>'
 )
 
+# 登录页不加载部署 SPA 的 app.js，其用户名/密码输入框的通用清除按钮在此单独注入
+# （与 app.js initInputClear 同交互：浮动「×」、聚焦非空显示、清空后派发 input 事件）。
+LOGIN_CLEAR_SCRIPT = (
+    '<script id="pgdeploy-login-clear">(function(){'
+    'var S="input:not([type=checkbox]):not([type=radio]):not([readonly]):not([disabled])";'
+    'var b=document.createElement("button");b.type="button";b.tabIndex=-1;b.title="\u6e05\u7a7a";'
+    'b.className="input-clear";b.textContent="\u00d7";'
+    'b.style.cssText="position:fixed;z-index:3000;display:none;width:18px;height:18px;padding:0;'
+    'border:none;border-radius:50%;background:#94a3b8;color:#fff;font-size:14px;line-height:18px;'
+    'text-align:center;cursor:pointer;";'
+    'document.body.appendChild(b);'
+    'function match(el){return el&&el.matches&&el.matches(S);}'
+    'function hide(){b.style.display="none";}'
+    'function target(){var el=document.activeElement;return match(el)?el:null;}'
+    'function place(){var el=target();if(!el||!el.isConnected||!el.value){hide();return;}'
+    'var r=el.getBoundingClientRect();if(!r.width||!r.height){hide();return;}'
+    'b.style.display="";b.style.top=(r.top+Math.max(2,(r.height-18)/2))+"px";'
+    'b.style.left=(r.right-24)+"px";}'
+    'document.addEventListener("focusin",function(e){if(match(e.target))place();else hide();});'
+    'document.addEventListener("focusout",function(){setTimeout(function(){if(!target())hide();},0);});'
+    'document.addEventListener("input",function(e){if(match(e.target))place();},true);'
+    'document.addEventListener("scroll",function(){place();},true);'
+    'window.addEventListener("resize",function(){place();});'
+    'b.addEventListener("mousedown",function(e){e.preventDefault();});'
+    'b.addEventListener("click",function(){var el=target();if(!el)return;el.value="";'
+    'el.dispatchEvent(new Event("input",{bubbles:true}));'
+    'el.dispatchEvent(new Event("change",{bubbles:true}));el.focus();hide();});'
+    '})();</script>'
+)
+
 
 def make_login_next_middleware():
-    """登录页表单 action 补上当前 query（保留 next 回跳）；仅 /login GET HTML 生效。"""
+    """登录页表单 action 补上当前 query（保留 next 回跳）+ 注入输入框通用清除；仅 /login GET HTML 生效。"""
     from starlette.middleware.base import BaseHTTPMiddleware
     from starlette.responses import Response
+
+    inject = LOGIN_NEXT_SCRIPT + LOGIN_CLEAR_SCRIPT
 
     class LoginNextMiddleware(BaseHTTPMiddleware):
         async def dispatch(self, request, call_next):
@@ -323,9 +355,9 @@ def make_login_next_middleware():
                 text = body.decode("utf-8", "replace")
                 if 'id="pgdeploy-login-next"' not in text:
                     if "</body>" in text:
-                        text = text.replace("</body>", LOGIN_NEXT_SCRIPT + "</body>", 1)
+                        text = text.replace("</body>", inject + "</body>", 1)
                     else:
-                        text += LOGIN_NEXT_SCRIPT
+                        text += inject
                     body = text.encode("utf-8")
                 headers = {k: v for k, v in resp.headers.items()
                            if k.lower() not in ("content-length", "content-type")}

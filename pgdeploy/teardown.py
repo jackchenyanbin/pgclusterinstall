@@ -8,7 +8,7 @@ from . import pg_impl
 
 TEARDOWN_CMD = r"""
 set -u
-for unit in patroni postgres etcd; do
+for unit in patroni postgres etcd pgbouncer pgcat; do
   systemctl stop $unit.service >/dev/null 2>&1 || true
   systemctl disable $unit.service >/dev/null 2>&1 || true
 done
@@ -18,19 +18,26 @@ systemctl reset-failed >/dev/null 2>&1 || true
 pkill -9 -u postgres >/dev/null 2>&1 || true
 pkill -9 -x etcd >/dev/null 2>&1 || true
 pkill -9 -x postgres >/dev/null 2>&1 || true
+pkill -9 -x pgbouncer >/dev/null 2>&1 || true
+pkill -9 -x pgcat >/dev/null 2>&1 || true
 rm -f /usr/lib/systemd/system/postgres.service /usr/lib/systemd/system/patroni.service /usr/lib/systemd/system/etcd.service
 rm -f /etc/systemd/system/postgres.service /etc/systemd/system/patroni.service /etc/systemd/system/etcd.service
+rm -f /usr/lib/systemd/system/pgbouncer.service /usr/lib/systemd/system/pgcat.service
+rm -f /etc/systemd/system/pgbouncer.service /etc/systemd/system/pgcat.service
 rm -f /usr/lib/systemd/system/pg-log-clean.service /usr/lib/systemd/system/pg-log-clean.timer
 rm -f /etc/systemd/system/pg-log-clean.service /etc/systemd/system/pg-log-clean.timer
 systemctl daemon-reload >/dev/null 2>&1 || true
 rm -rf /pgdb /soft /etc/patroni /var/lib/etcd /usr/local/bin/etcd /usr/local/bin/etcdctl /usr/local/bin/etcdutl
+rm -rf /etc/pgbouncer /etc/pgcat /usr/local/bin/pgcat /usr/local/bin/pgbouncer
 rm -rf /tmp/pg_src_* /tmp/postgresql-*.tar.gz /tmp/etcd-v*.tar.gz /tmp/etcd-v*-linux-amd64 /tmp/pg_basebackup_*.sh /tmp/create_replicator.sql /tmp/pg_build_*.log
 rm -f /var/spool/cron/postgres
 rm -f /root/.ssh/id_rsa /root/.ssh/id_rsa.pub /root/.ssh/authorized_keys
 userdel -r postgres >/dev/null 2>&1 || true
 userdel -r etcd >/dev/null 2>&1 || true
+userdel -r pgbouncer >/dev/null 2>&1 || true
 groupdel postgres >/dev/null 2>&1 || true
 groupdel etcd >/dev/null 2>&1 || true
+groupdel pgbouncer >/dev/null 2>&1 || true
 rm -f /usr/local/bin/patroni /usr/local/bin/patronictl
 # 卸载部署时 pip 安装的 HA 组件（不动系统 RPM 自带模块与通用依赖）
 for pkg in patroni python-etcd psycopg2-binary; do
@@ -40,7 +47,7 @@ echo TEARDOWN_DONE
 """
 
 STATE_CMD = r"""
-for unit in patroni postgres etcd; do
+for unit in patroni postgres etcd pgbouncer pgcat; do
   a=$(systemctl is-active $unit.service 2>/dev/null)
   printf "unit %-9s active=%s\n" $unit "${a:-none}"
 done
@@ -48,8 +55,9 @@ a=$(systemctl is-active pg-log-clean.timer 2>/dev/null)
 printf "unit %-9s active=%s\n" pg-log-clean.timer "${a:-none}"
 id postgres >/dev/null 2>&1 && echo "postgres user: 存在" || echo "postgres user: 无"
 id etcd >/dev/null 2>&1 && echo "etcd user: 存在" || echo "etcd user: 无"
-ls -d /pgdb /etc/patroni /var/lib/etcd 2>/dev/null || echo "目录: 无残留"
-ss -lntp 2>/dev/null | grep -E ':(5785|2379|2380|8008) ' || echo "端口 5785/2379/2380/8008: 未监听"
+id pgbouncer >/dev/null 2>&1 && echo "pgbouncer user: 存在" || echo "pgbouncer user: 无"
+ls -d /pgdb /etc/patroni /var/lib/etcd /etc/pgbouncer /etc/pgcat 2>/dev/null || echo "目录: 无残留"
+ss -lntp 2>/dev/null | grep -E ':(5785|2379|2380|8008|6432) ' || echo "端口 5785/2379/2380/8008/6432: 未监听"
 """
 
 

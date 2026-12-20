@@ -8,6 +8,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import sys
 import tarfile
 import threading
@@ -29,6 +30,7 @@ from pgdeploy.context import DeployContext
 from server import store
 from server import aidbm_bridge as bridge
 from deploykit import registry, register_all
+from deploykit import systune
 
 register_all()
 
@@ -392,6 +394,11 @@ def api_task(task_id: str):
     rec = store.get_task(task_id)
     if not rec:
         raise HTTPException(404, "任务不存在")
+    # 预计耗时（分钟）：进度页签展示预计完成时刻/剩余时间
+    params = rec.get("params") or {}
+    rec["eta_minutes"] = registry.estimate_minutes(
+        rec.get("component") or "pg", rec.get("mode") or "single",
+        len(params.get("hosts") or []), offline=bool(params.get("offline_bundle")))
     return rec
 
 
@@ -446,6 +453,97 @@ def api_config_preview(body: dict):
     except ValueError as e:
         raise HTTPException(400, str(e))
     return {"files": spec["preview"](config, mode)}
+
+
+# ============================================================
+# 系统调优（sysctl-tune.sh 场景化内核调优：预演/执行/备份/回滚）
+# ============================================================
+def _systune_check(body, need_confirm=True, need_scenario=True):
+    """统一前置校验：主机/场景/选项合法性；高风险开关需显式二次确认。"""
+    params = body.get("params") or body
+    try:
+        config = systune.build_config(params)
+        scenario = params.get("scenario", "")
+        opts = dict(params.get("options") or {})
+        if need_scenario:
+            systune.build_args(scenario, opts)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if need_confirm and any(opts.get(k) for k in systune.HIGH_RISK) and not body.get("confirmed"):
+        raise HTTPException(400, "已开启高风险选项（tmpfs 挂载/服务瘦身/I/O 与 CPU 调频），需二次确认后执行")
+    # 自定义覆盖：字符/类型/依赖校验（非法输入预览也拦）；高风险键改动需二次确认
+    ov = opts.get("overrides") or {}
+    dl = opts.get("deletes") or []
+    if ov or dl:
+        vr = systune.validate_overrides(body.get("recommend") or {}, body.get("nofile") or 0,
+                                        ov, dl, scenario)
+        if not vr["ok"]:
+            raise HTTPException(400, "；".join(vr["errors"]))
+        if need_confirm and vr["risk"] and not body.get("confirmed_risk"):
+            raise HTTPException(400, "修改了高风险参数（" + ", ".join(x["key"] for x in vr["risk"])
+                                + "），需二次确认后执行")
+        opts["confirmed_risk"] = bool(body.get("confirmed_risk"))
+    config["scenario"] = scenario
+    config["options"] = opts
+    return params, config
+
+
+@deploy_app.get("/api/systune/scenarios")
+def api_systune_scenarios():
+    return {"scenarios": systune.SCENARIOS, "recommend": systune.RECOMMEND,
+            "high_risk": list(systune.HIGH_RISK), "backup_root": systune.BACKUP_ROOT,
+            "param_notes": systune.PARAM_NOTES, "param_rules": systune.PARAM_RULES,
+            "param_risk": systune.PARAM_RISK, "param_groups": systune.PARAM_GROUPS}
+
+
+@deploy_app.post("/api/systune/validate-overrides")
+def api_systune_validate_overrides(body: dict):
+    """自定义覆盖纯校验（无 SSH）：编辑时实时反馈；run 任务内以权威推荐值复核。"""
+    return systune.validate_overrides(body.get("recommend") or {}, body.get("nofile") or 0,
+                                      body.get("overrides") or {}, body.get("deletes") or [],
+                                      body.get("scenario") or "")
+
+
+@deploy_app.post("/api/systune/dry-run")
+def api_systune_dry_run(body: dict):
+    """预演：逐机 --dry-run，返回将发生的变更清单（不落盘、不生效）。"""
+    params, _ = _systune_check(body, need_confirm=False)
+    return systune.dry_run(params)
+
+
+@deploy_app.post("/api/systune/run")
+def api_systune_run(body: dict):
+    params, config = _systune_check(body)
+    ips = ", ".join(config["hosts"])
+    title = f"系统调优 {config['scenario']} {ips}"
+    task_id = mgr.start("tune", "tune", title, params,
+                        lambda ctx: systune.run_tune(config, ctx), component="systune")
+    return {"task_id": task_id}
+
+
+@deploy_app.post("/api/systune/backups")
+def api_systune_backups(body: dict):
+    """列出目标机历史备份目录（时间戳_场景）；仅用首台主机凭据。"""
+    try:
+        return systune.list_backups(body.get("params") or body)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@deploy_app.post("/api/systune/rollback")
+def api_systune_rollback(body: dict):
+    params, config = _systune_check(body, need_confirm=False, need_scenario=False)
+    rollback_dir = (body.get("dir") or "").strip()
+    # 只允许回滚脚本备份根下的目录，拒绝任意路径注入
+    if not re.fullmatch(re.escape(systune.BACKUP_ROOT) + r"/\d{14}_[a-z0-9]+", rollback_dir):
+        raise HTTPException(400, f"备份目录非法：应为 {systune.BACKUP_ROOT}/时间戳_场景")
+    config["rollback_dir"] = rollback_dir
+    ips = ", ".join(config["hosts"])
+    title = f"调优回滚 {os.path.basename(rollback_dir)} {ips}"
+    task_id = mgr.start("tune", "rollback", title,
+                        {"hosts": params.get("hosts"), "dir": rollback_dir},
+                        lambda ctx: systune.run_rollback(config, ctx), component="systune")
+    return {"task_id": task_id}
 
 
 # ============================================================

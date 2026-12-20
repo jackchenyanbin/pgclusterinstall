@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>组件部署平台</title>
 <link rel="icon" href="/deploy/favicon.ico">
-<link rel="stylesheet" href="/deploy/static/css/style.css?v=3.14.1">
+<link rel="stylesheet" href="/deploy/static/css/style.css?v=3.19.0">
 <script src="/deploy/static/vendor/vue.global.prod.js?v=3.13.0"></script>
 </head>
 <body>
@@ -173,7 +173,16 @@
                        :class="{invalid: wizard.params._miss && wizard.params._miss[f.key]}"
                        @update:model-value="clearMiss(f.key)"></pwd-input>
             <input v-else-if="f.type==='number'" type="number" v-model.number="wizard.params[f.key]"
+                   :min="f.min" :max="f.max" step="1"
                    :class="{invalid: wizard.params._miss && wizard.params._miss[f.key]}" @input="clearMiss(f.key)">
+            <span v-else-if="f.type==='file'" class="file-row">
+              <input v-model.trim="wizard.params[f.key]" :placeholder="f.placeholder||''"
+                     :class="{invalid: wizard.params._miss && wizard.params._miss[f.key]}" @input="clearMiss(f.key)">
+              <button class="mini" @click="openPicker(wizard.params, f.key)">选择文件</button>
+              <button class="mini" :disabled="uploading" @click="chooseUpload(f.key)">
+                {{ uploading ? '上传中…' : '上传安装包' }}
+              </button>
+            </span>
             <input v-else v-model.trim="wizard.params[f.key]" :placeholder="f.placeholder||''"
                    :class="{invalid: wizard.params._miss && wizard.params._miss[f.key]}" @input="clearMiss(f.key)">
             <span v-if="f.test_db" class="db-test-row">
@@ -204,7 +213,7 @@
               <small v-if="offlineField.hint" class="hint">{{ offlineField.hint }}</small>
             </label>
           </div>
-          <p class="hint">没有离线包？到「离线包制作」页生成（控制端需可联网，另需一台同 OS 辅助机收集 RPM）。</p>
+          <p class="hint">没有离线包？到「离线包制作」页生成（控制端需可联网，另需一台同 OS 家族与版本的辅助机收集依赖闭包，RHEL/DEB/SUSE 均可）。</p>
         </template>
         <template v-else-if="packageFields.length">
           <h2>安装包</h2>
@@ -265,6 +274,7 @@
         <table class="kv">
           <tr><td>组件</td><td><span class="comp-badge sm">{{ (curSpec||{}).badge }}</span> {{ compName(wizard.component) }}</td></tr>
           <tr><td>部署模式</td><td>{{ modeName(wizard.mode) }} · {{ wizard.offline ? '离线' : '在线' }}</td></tr>
+          <tr><td>预计耗时</td><td>{{ etaText }}<span class="hint">（估算值，实际视网络与机器性能浮动）</span></td></tr>
           <tr><td>目标机器</td><td>
             <span v-for="(h,i) in wizard.hosts" :key="i" class="chip">{{ hostRole(i) }} {{ h.ip }}</span>
           </td></tr>
@@ -279,6 +289,11 @@
             <button class="mini" @click="wizard.step=3">查看/编辑</button>
           </td></tr>
         </table>
+        </div>
+        <div v-if="tuneRecommend" class="tune-reco">
+          <span>推荐调优场景：<b>{{ tuneRecommend }}</b> —— {{ tuneScenarioDescOf(tuneRecommend) }}</span>
+          <button class="mini" @click="gotoTuneFromWizard">前往系统调优（预填主机与场景）</button>
+          <small class="hint">不会自动执行；需在「系统调优」页预演并确认后才执行。</small>
         </div>
         <p class="hint">提交后可在「任务进度」页实时查看阶段进度与日志，支持中途取消（不自动回滚）。</p>
         <div class="btn-row">
@@ -299,7 +314,8 @@
 
     <!-- ============ 集群状态 ============ -->
     <section v-show="activeKey==='status'">
-      <h1>集群状态 <button class="mini" @click="loadDeployTasks(1)">刷新</button></h1>
+      <h1>集群状态 <button class="mini" @click="refreshStatus">刷新</button>
+        <span v-if="refreshMark.status" class="hint">已刷新 {{ refreshMark.status }}</span></h1>
       <div class="card">
         <div class="table-wrap">
         <table class="grid">
@@ -407,7 +423,8 @@
     <section v-show="activeKey==='teardown'">
       <h1>卸载清理</h1>
       <div class="card">
-        <h2>方式一：按历史任务卸载 <button class="mini" @click="loadDeployTasks(1)">刷新</button></h2>
+        <h2>方式一：按历史任务卸载 <button class="mini" @click="refreshTeardown">刷新</button>
+          <span v-if="refreshMark.teardown" class="hint">已刷新 {{ refreshMark.teardown }}</span></h2>
         <div class="table-wrap">
         <table class="grid">
           <thead><tr><th>任务</th><th>组件</th><th>模式</th><th>状态</th><th>开始时间</th><th>结束时间</th><th>操作</th></tr></thead>
@@ -460,7 +477,8 @@
 
     <!-- ============ 历史任务 ============ -->
     <section v-show="activeKey==='history'">
-      <h1>历史任务 <button class="mini" @click="loadHistory">刷新</button></h1>
+      <h1>历史任务 <button class="mini" @click="refreshHistory">刷新</button>
+        <span v-if="refreshMark.history" class="hint">已刷新 {{ refreshMark.history }}</span></h1>
       <div class="card">
         <div class="table-wrap">
         <table class="grid">
@@ -521,8 +539,9 @@
             </select>
           </label>
         </div>
-        <p class="hint">控制端下载组件发行包与依赖；RPM 依赖闭包由「辅助机」收集
-          （辅助机需与目标机同 OS 大版本，可联网或有光盘 yum 源）。</p>
+        <p class="hint">控制端下载组件发行包与依赖；依赖闭包由「辅助机」收集
+          （辅助机需与目标机同 OS 家族与版本，RHEL/DEB/SUSE 均可，离线包与目标机家族必须一致；
+          rhel 可联网或有光盘 yum 源，deb/suse 需已配置可用软件源）。</p>
         <div class="form-grid">
           <label v-for="f in bundleFields" :key="f.key" :class="{wide: f.wide || f.type==='file'}">{{ f.label }}
             <span v-if="f.type==='file'" class="file-row">
@@ -532,7 +551,7 @@
             <input v-else v-model.trim="bundleForm[f.key]" :placeholder="f.placeholder||''">
           </label>
         </div>
-        <h2>RPM 辅助机</h2>
+        <h2>依赖收集辅助机</h2>
         <div class="form-grid">
           <label>IP<input v-model.trim="bundleHelper.ip"></label>
           <label>SSH 端口<input v-model.number="bundleHelper.ssh_port"></label>
@@ -569,6 +588,292 @@
       </div>
     </section>
 
+    <!-- ============ 系统调优（sysctl-tune.sh 场景化内核调优） ============ -->
+    <section v-show="activeKey==='tune'">
+      <h1>系统调优 <small>场景化内核参数 / 资源限制 / BBR &amp; THP（sysctl-tune.sh v2.3）</small></h1>
+      <div class="card">
+        <h2>目标主机 <small>支持单台或多台批量（逐机串行执行）</small></h2>
+        <div class="table-wrap">
+        <table class="host-table">
+          <thead><tr><th>IP 地址</th><th>SSH 端口</th><th>用户名</th><th>密码</th><th>连接测试</th><th></th></tr></thead>
+          <tbody><tr v-for="(h,i) in tune.hosts" :key="i">
+            <td><input v-model.trim="h.ip" :class="{invalid: h._miss && h._miss.ip}" @input="h._miss && (h._miss.ip=false)" placeholder="如 192.168.100.134"></td>
+            <td><input v-model.number="h.ssh_port" class="w60"></td>
+            <td><input v-model.trim="h.ssh_user" class="w90" :class="{invalid: h._miss && h._miss.ssh_user}" @input="h._miss && (h._miss.ssh_user=false)"></td>
+            <td><pwd-input v-model="h.ssh_pass" :class="{invalid: h._miss && h._miss.ssh_pass}" @update:model-value="h._miss && (h._miss.ssh_pass=false)"></pwd-input></td>
+            <td>
+              <button class="mini" :disabled="h._testing" @click="testConn(h)">{{ h._testing ? '测试中…' : '测试' }}</button>
+              <span v-if="h._test" :class="h._test.ok?'ok-text':'err-text'">{{ h._test.msg }}</span>
+            </td>
+            <td><button v-if="tune.hosts.length>1" class="mini danger" @click="tune.hosts.splice(i,1)">移除</button></td>
+          </tr></tbody>
+        </table>
+        </div>
+        <button class="mini" @click="tune.hosts.push(newHost())">+ 添加机器</button>
+        <p class="hint">要求目标机为 Linux 且具备 root 权限（非 root 账号需可 sudo，平台透明提权）；兼容 CentOS 7/8/9、Rocky/Alma 8/9、Debian 12/13、Kylin V10、UOS；全流程离线可用，脚本随平台分发到目标机临时目录，执行后自动清理。</p>
+      </div>
+      <div class="card">
+        <h2>调优场景 <small>单选；参数取值由脚本按场景决定，平台不重写调优逻辑</small></h2>
+        <div class="mode-grid">
+          <div v-for="s in tune.scenarios" :key="s.key" :class="['mode-card',{sel: tune.scenario===s.key}]" @click="tune.scenario=s.key">
+            <div class="mode-title">{{ s.key }}</div>
+            <div class="mode-desc">{{ s.desc }}</div>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <h2>高级选项 <small>默认保守；与脚本参数一一映射</small></h2>
+        <div class="src-row tune-opts">
+          <label :class="['src-card',{sel: tune.opts.no_apply}]">
+            <input type="checkbox" v-model="tune.opts.no_apply"><b>仅写文件不立即生效（--no-apply）</b>
+            <span>写入配置文件但不立即 sysctl -w，重启后生效</span>
+          </label>
+          <label :class="['src-card',{sel: tune.opts.no_limits_d}]">
+            <input type="checkbox" v-model="tune.opts.no_limits_d"><b>不写 limits.d（--no-limits-d）</b>
+            <span>只调 systemd 段，不写 /etc/security/limits.d</span>
+          </label>
+          <label :class="['src-card',{sel: tune.opts.persist_thp}]">
+            <input type="checkbox" v-model="tune.opts.persist_thp"><b>THP 持久化（--persist-thp）</b>
+            <span>写入 systemd unit 重启保持；<em class="warn-text">不开启则 THP 设置重启失效</em></span>
+          </label>
+          <label :class="['src-card',{sel: tune.opts.no_bbr}]">
+            <input type="checkbox" v-model="tune.opts.no_bbr"><b>强制关闭 BBR（--no-bbr）</b>
+            <span>保留内核默认拥塞算法（默认按场景，内核 ≥ 4.9 启用 BBR）</span>
+          </label>
+        </div>
+        <div class="form-grid">
+          <label>透明大页 THP（--thp）
+            <select v-model="tune.opts.thp">
+              <option value="">按场景默认</option>
+              <option value="never">never（关闭）</option>
+              <option value="madvise">madvise</option>
+              <option value="always">always</option>
+            </select>
+            <small class="hint">数据库 / 缓存 / JVM 场景默认 never</small>
+          </label>
+          <label>TCP Fast Open（--tfo / --no-tfo）
+            <select v-model="tune.opts.tfo">
+              <option value="">按场景默认</option>
+              <option value="on">强制开启</option>
+              <option value="off">强制关闭</option>
+            </select>
+            <small class="hint">仅 web / gateway 入口层场景默认开启</small>
+          </label>
+        </div>
+        <h2>高风险选项 <small>默认关闭；开启后执行前需在确认框中二次确认</small></h2>
+        <div class="src-row tune-opts">
+          <label :class="['src-card',{sel: tune.opts.with_tmpfs}]">
+            <input type="checkbox" v-model="tune.opts.with_tmpfs"><b>tmpfs 挂载（--with-tmpfs）</b>
+            <span class="warn-text">/tmp、/var/tmp 挂为内存文件系统（size=1g），重启数据丢失</span>
+          </label>
+          <label :class="['src-card',{sel: tune.opts.slim_services}]">
+            <input type="checkbox" v-model="tune.opts.slim_services"><b>服务瘦身（--slim-services）</b>
+            <span class="warn-text">stop+disable 桌面/外设/邮件类服务，原状态记入备份可回滚</span>
+          </label>
+          <label :class="['src-card',{sel: tune.opts.io_cpu}]">
+            <input type="checkbox" v-model="tune.opts.io_cpu"><b>I/O 与 CPU 调优（--io-cpu）</b>
+            <span class="warn-text">I/O 调度器 + CPU 调频 performance，仅运行时生效，重启失效</span>
+          </label>
+        </div>
+        <p class="hint">幂等保证：脚本按键 upsert，同一主机同一场景重复执行结果一致；每次执行都会生成新的备份目录（时间戳_场景）。</p>
+        <p v-if="tune.error" class="err-text">{{ tune.error }}</p>
+        <div class="btn-row">
+          <button class="primary" :disabled="tune.dryRunning || tune.status==='running'" @click="runTuneDry">
+            {{ tune.dryRunning ? '预演中…' : '预演（dry-run）' }}
+          </button>
+          <button class="primary big" :disabled="tune.dryRunning || tune.status==='running'" @click="openTuneConfirm">执行调优</button>
+          <button v-if="tune.taskId" class="mini" @click="openTask(tune.taskId)">在任务进度页查看</button>
+        </div>
+        <p class="hint">建议先预演确认变更清单，再正式执行；执行后查看下方校验结果与「下一步必做」建议。</p>
+      </div>
+      <div class="card" v-if="tuneEditRows.length">
+        <h2>本次下发参数清单（可编辑） <small>推荐值来自本次 dry-run 目标机实际装配；修改仅作用于本次任务，不改脚本场景默认</small></h2>
+        <div class="toolbar">
+          <button class="mini" :disabled="!tuneHasEdit" @click="resetAllTune">全部重置为推荐值</button>
+          <input class="tune-filter" v-model="tune.groupFilter" placeholder="按参数名 / 含义过滤…">
+          <span class="hint">已修改 {{ Object.keys(tune.overrides).length }} 项 · 移除 {{ tune.deletes.length }} 项 · 新增 {{ tune.customs.length }} 项</span>
+        </div>
+        <div class="table-wrap">
+        <table class="grid tune-edit">
+          <thead><tr><th>参数</th><th>含义</th><th>场景推荐值</th><th>自定义值</th><th>操作</th></tr></thead>
+          <tbody>
+            <template v-for="g in tuneEditGroups" :key="g.key">
+              <tr class="tune-group-row" @click="toggleTuneGroup(g)">
+                <td colspan="5">
+                  <span class="tune-caret">{{ tuneGroupCollapsed(g) ? '▸' : '▾' }}</span>
+                  <b>{{ g.name }}</b>
+                  <small>{{ g.rows.length }} 项<template v-if="g.modified"> · 已修改 {{ g.modified }}</template><template v-if="g.deleted"> · 移除 {{ g.deleted }}</template></small>
+                </td>
+              </tr>
+              <tr v-for="r in g.rows" :key="r.key" v-show="!tuneGroupCollapsed(g)" :class="{ 'tune-row-del': r.deleted }">
+                <td class="mono">{{ r.key }}<br><small v-if="tune.paramRisk[r.key]" class="warn-text">高风险参数</small></td>
+                <td class="hint">{{ tune.notes[r.key] || '—' }}</td>
+                <td class="mono">{{ r.custom ? '（新增）' : r.recommend }}</td>
+                <td>
+                  <input v-if="r.custom" class="mono" v-model="r.ref.value" placeholder="自定义取值">
+                  <input v-else class="mono" :value="tune.overrides[r.key] !== undefined ? tune.overrides[r.key] : r.recommend"
+                         :disabled="r.deleted" @input="setTuneValue(r.key, $event.target.value)">
+                  <small v-if="tune.paramRisk[r.key] && (r.modified || r.deleted)" class="warn-text tune-row-risk">{{ tune.paramRisk[r.key] }}</small>
+                </td>
+                <td class="ops">
+                  <template v-if="r.deleted">
+                    <span class="err-text">本次不下发</span>
+                    <button class="mini" @click="restoreTuneRow(r.key)">恢复</button>
+                  </template>
+                  <template v-else>
+                    <button class="mini" :disabled="!r.modified" @click="resetTuneRow(r)">{{ r.custom ? '移除' : '重置' }}</button>
+                    <button v-if="!r.custom" class="mini danger" @click="deleteTuneRow(r)">删除</button>
+                  </template>
+                </td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+        </div>
+        <p v-if="tune.groupFilter.trim() && !tuneEditGroups.length" class="hint">无匹配「{{ tune.groupFilter }}」的参数（按参数名与含义过滤）。</p>
+        <div class="toolbar tune-add">
+          <input class="mono" v-model="tune.newKey" placeholder="新增参数键，如 net.core.somaxconn">
+          <input class="mono" v-model="tune.newValue" placeholder="取值（多值空格分隔）">
+          <button class="mini" @click="addTuneCustom">新增参数</button>
+        </div>
+        <p v-if="tune.editError" class="err-text">{{ tune.editError }}</p>
+        <p v-for="(e,i) in tune.ovErrors" :key="'oe'+i" class="err-text">{{ e }}</p>
+        <p v-for="(w,i) in tune.ovWarnings" :key="'ow'+i" class="warn-text">{{ w }}</p>
+        <p class="hint">非法输入将阻止预演/执行；高风险项修改需在确认框二次确认。多机时覆盖统一下发全部主机，执行前逐机 dry-run 复校验兜底。分组与脚本参数装配顺序同源，点分组标题可折叠/展开；新增参数若命中脚本分组的键会自动归入该组，其余归「自定义新增」。</p>
+      </div>
+      <div class="card" v-if="tune.dryResults.length">
+        <h2>预演变更清单 <small>--dry-run：不落盘、不生效（含备份也不创建）</small></h2>
+        <div v-for="r in tune.dryResults" :key="r.host">
+          <div class="toolbar"><b>{{ r.host }}</b>
+            <span :class="r.ok?'ok-text':'err-text'">{{ r.ok ? '预演成功' : r.error }}</span></div>
+          <div class="tune-paths" v-if="r.ok">
+            <p class="hint">预计备份目录（执行时生成，预演不创建）：<span class="mono">{{ r.backup_dir || '执行时生成' }}</span></p>
+            <p v-for="f in (r.files || [])" :key="f.path" class="hint">
+              <span class="mono">{{ f.path }}</span> —
+              {{ f.action === 'upsert' ? 'upsert 修改既有配置' : '生成/修改' }}<span v-if="f.existed">（既有文件，改前备份）</span>
+            </p>
+          </div>
+          <pre class="pre">{{ (r.changes && r.changes.length ? r.changes : [r.output || r.error]).join('\n') }}</pre>
+        </div>
+      </div>
+      <div class="card log-card" v-if="tune.logs.length">
+        <div class="log-head">
+          <b>执行日志</b>
+          <span v-if="tune.status" :class="['status-badge', tune.status]">{{ statusText(tune.status) }}</span>
+          <label class="autoscroll"><input type="checkbox" v-model="tuneAutoScroll"> 自动滚动</label>
+          <button class="mini" @click="tune.logs=[]">清屏</button>
+        </div>
+        <div class="log-box" ref="tuneLogBox">
+          <div v-for="(l,i) in tune.logs" :key="i" :class="['log-line', l.level]">
+            <span class="log-ts">{{ l.ts }}</span>{{ l.message }}
+          </div>
+        </div>
+      </div>
+      <div class="card" v-for="r in tune.results" :key="r.host">
+        <h2>{{ r.rollback ? '回滚结果' : '校验结果' }} · {{ r.host }}
+          <span :class="['status-badge', r.ok?'success':'failed']">{{ r.ok ? '成功' : '失败' }}</span></h2>
+        <p v-if="r.error" class="err-text">{{ r.error }}</p>
+        <p v-if="r.backup_dir" class="hint">备份目录：<span class="mono">{{ r.backup_dir }}</span>（可在下方「历史备份与回滚」中回滚）</p>
+        <div class="tune-paths" v-if="!r.rollback && tuneFilesFor(r).length">
+          <p class="hint"><b>本次涉及的配置文件：</b></p>
+          <p v-for="f in tuneFilesFor(r)" :key="f.path" class="hint">
+            <span class="mono">{{ f.path }}</span> —
+            {{ f.action === 'upsert' ? 'upsert 修改既有配置' : '生成/修改' }}<span v-if="f.existed">（既有文件，已备份）</span><span v-if="f.src === 'preview'">（来自预演）</span>
+          </p>
+        </div>
+        <div class="table-wrap" v-if="r.verify && r.verify.length">
+        <table class="grid">
+          <thead><tr><th>参数</th><th>含义</th><th>实际值</th><th>期望值</th><th>结果</th></tr></thead>
+          <tbody><tr v-for="(v,i) in r.verify" :key="i">
+            <td class="mono">{{ v.key }}</td><td class="hint">{{ tune.notes[v.key] || '—' }}</td><td class="mono">{{ v.actual }}</td><td class="mono">{{ v.expect || '-' }}</td>
+            <td><span :class="['pill', v.info ? '' : (v.ok ? 'running' : 'stopped')]">{{ v.info ? '信息' : (v.ok ? '✓ 通过' : '! 不一致') }}</span></td>
+          </tr></tbody>
+        </table>
+        </div>
+        <template v-if="r.next_steps && r.next_steps.length">
+          <h2>下一步必做</h2>
+          <ul class="tune-steps"><li v-for="(s,i) in r.next_steps" :key="i">{{ s }}</li></ul>
+        </template>
+        <p v-if="r.rollback" class="warn-text">回滚仅恢复配置文件：未被旧配置覆盖的运行时参数（含 THP）仍为调优值，重启后才回到默认；tmpfs 挂载需重启或手动 umount；已加载的 BBR 模块重启后不再自动加载。</p>
+      </div>
+      <div class="card">
+        <h2>历史备份与回滚 <small>{{ tune.backupRoot }}</small></h2>
+        <div class="toolbar">
+          <label>查询主机
+            <select v-model="tune.backupHost">
+              <option value="">选择主机…</option>
+              <option v-for="h in tune.hosts.filter(x=>x.ip)" :key="h.ip" :value="h.ip">{{ h.ip }}</option>
+            </select>
+          </label>
+          <button class="mini" :disabled="tune.backupsLoading" @click="loadTuneBackups">
+            {{ tune.backupsLoading ? '查询中…' : '查询备份' }}
+          </button>
+        </div>
+        <p v-if="tune.backupsError" class="err-text">{{ tune.backupsError }}</p>
+        <div class="table-wrap" v-if="tune.backups.length">
+        <table class="grid">
+          <thead><tr><th>备份目录</th><th>场景</th><th>备份时间</th><th>操作</th></tr></thead>
+          <tbody><tr v-for="b in tune.backups" :key="b.name">
+            <td class="mono">{{ b.path }}</td>
+            <td>{{ b.scenario }} <span class="hint">{{ b.scenario_desc }}</span></td>
+            <td>{{ b.time }}</td>
+            <td><button class="mini danger" :disabled="tune.status==='running'" @click="rollbackTune(b)">回滚</button></td>
+          </tr></tbody>
+        </table>
+        </div>
+        <p v-else-if="tune.backupsLoaded" class="hint">该主机暂无历史备份目录。</p>
+        <p class="hint">回滚执行脚本 --rollback：按备份清单恢复被改配置文件、删除本次运行新建文件、恢复服务原状态；仅恢复配置文件，部分运行时参数（含 THP）需重启才还原。</p>
+      </div>
+    </section>
+
+    <!-- ============ 系统调优执行确认弹窗 ============ -->
+    <div v-if="tune.confirmShow" class="modal-mask" @click.self="tune.confirmShow=false">
+      <div class="modal">
+        <div class="modal-head">
+          <b>确认执行调优</b>
+          <button class="mini" @click="tune.confirmShow=false">关闭</button>
+        </div>
+        <div class="table-wrap">
+        <table class="kv">
+          <tr><td>目标主机</td><td><span v-for="h in tune.hosts" :key="h.ip" class="chip">{{ h.ip }}</span></td></tr>
+          <tr><td>调优场景</td><td>{{ tune.scenario }} —— {{ tuneScenarioDesc }}</td></tr>
+          <tr><td>已开启选项</td><td>{{ tuneOptsText || '全部默认（保守）' }}</td></tr>
+          <tr v-if="tuneHasEdit"><td>自定义参数</td><td>修改 {{ Object.keys(tune.overrides).length }} 项 · 移除 {{ tune.deletes.length }} 项 · 新增 {{ tune.customs.length }} 项（仅本次任务生效，场景默认不变）</td></tr>
+          <tr><td>备份</td><td>每次执行在 {{ tune.backupRoot }} 生成新备份目录（时间戳_场景）；回滚将按备份清单整文件恢复，本次新建文件会被删除</td></tr>
+        </table>
+        </div>
+        <div class="tune-paths" v-if="tune.dryResults.length">
+          <p class="hint"><b>备份与配置文件路径（取自各主机 dry-run；备份目录执行时才创建）：</b></p>
+          <div v-for="r in tune.dryResults.filter(x=>x.ok)" :key="'cp'+r.host">
+            <p class="hint"><b>{{ r.host }}</b> 预计备份目录 <span class="mono">{{ r.backup_dir || '执行时生成' }}</span></p>
+            <p v-for="f in (r.files || [])" :key="r.host+f.path" class="hint">
+              <span class="mono">{{ f.path }}</span> —
+              {{ f.action === 'upsert' ? 'upsert 修改既有配置' : '生成/修改' }}<span v-if="f.existed">（既有文件，改前备份）</span>
+            </p>
+          </div>
+        </div>
+        <p v-else class="hint">尚未预演：建议先点「预演（dry-run）」获取各主机真实备份与配置文件路径；备份目录将在执行时于 {{ tune.backupRoot }} 下生成。</p>
+        <div v-if="tuneHighRisk.length" class="tune-risk">
+          <p class="warn-text"><b>已开启高风险开关，请确认影响：</b></p>
+          <ul class="tune-steps"><li v-for="r in tuneHighRisk" :key="r.key" class="warn-text">{{ r.label }}：{{ r.impact }}</li></ul>
+        </div>
+        <div v-if="tune.ovRisk.length" class="tune-risk">
+          <p class="warn-text"><b>已修改高风险参数，请逐条确认影响：</b></p>
+          <ul class="tune-steps"><li v-for="r in tune.ovRisk" :key="r.key" class="warn-text">
+            <span class="mono">{{ r.key }}</span>：{{ r.from }} → {{ r.to }} —— {{ r.reason }}</li></ul>
+          <label class="warn-text tune-risk-ack"><input type="checkbox" v-model="tune.confirmedRisk"> 我已知晓上述高风险参数修改的影响，确认继续</label>
+        </div>
+        <p class="hint">执行后业务进程需重启才能拿到新的 LimitNOFILE；压测对比与 TIME_WAIT/OOM 观察见执行后的「下一步必做」建议。</p>
+        <div class="btn-row">
+          <button @click="tune.confirmShow=false">取消</button>
+          <button class="primary big" :disabled="tune.submitting || (tune.ovRisk.length && !tune.confirmedRisk)" @click="submitTune">
+            {{ tune.submitting ? '提交中…' : '确认执行' }}
+          </button>
+        </div>
+        <p v-if="tune.error" class="err-text">{{ tune.error }}</p>
+      </div>
+    </div>
+
     <!-- ============ 文件选择弹窗 ============ -->
     <div v-if="picker.show" class="modal-mask" @click.self="picker.show=false">
       <div class="modal">
@@ -599,9 +904,9 @@
     </div>
   </main>
 </div>
-<script src="/deploy/static/app.js?v=3.14.6"></script>
+<script src="/deploy/static/app.js?v=3.19.0"></script>
 <!-- 页签共享内核与备份灾备平台同源同份（合并模式 Flask /static 提供） -->
 <script src="/static/js/tabs-core.js?v=2026121401"></script>
-<script src="/deploy/static/tabs.js?v=3.14.0"></script>
+<script src="/deploy/static/tabs.js?v=3.16.0"></script>
 </body>
 </html>

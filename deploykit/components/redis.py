@@ -91,7 +91,7 @@ def render_redis_conf(config, role="master"):
     prefix, port = config["prefix"], config["port"]
     lines = [
         "# 由 deploykit 生成 · Redis " + ("主从" if config.get("_MODE") == "master_slave" else "单机"),
-        "# 日志保留 30 天 / 总量上限 5GB，redis-log-clean.timer 每日 03:10 清理",
+        f"# 日志{common.log_policy_text(config)}，redis-log-clean.timer 每日 03:10 清理",
         "bind 0.0.0.0",
         "protected-mode no",
         f"port {port}",
@@ -379,7 +379,7 @@ def query_status(config):
         ["监听端口", port], ["安装目录", prefix],
         ["配置文件", f"{prefix}/conf/redis.conf"], ["数据目录", f"{prefix}/data"],
         ["日志目录", f"{prefix}/logs"],
-        ["日志清理", "redis-log-clean.timer（保留 30 天 / 上限 5GB）"]]})
+        ["日志清理", f"redis-log-clean.timer（{common.log_policy_text(config)}）"]]})
     return out
 
 
@@ -400,7 +400,7 @@ BUNDLE = {
     }],
     "rpms": f"{COMPILE_DEPS} wget tar",
     "manifest": lambda p: {"redis_version": p.get("version") or "7.2.7"},
-    "name": lambda p, el: (f"redis-offline-{p.get('version') or '7.2.7'}-el{el}-"
+    "name": lambda p, el: (f"redis-offline-{p.get('version') or '7.2.7'}-{el}-"
                            f"{datetime.now().strftime('%Y%m%d')}.tar.gz"),
 }
 

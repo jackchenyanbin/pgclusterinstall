@@ -138,7 +138,7 @@ def render_my_cnf(config, server_id=1, slave=False, mgr_ip=None):
     bp, port = config["prefix"], config["port"]
     lines = [
         "# 由 deploykit 生成 · MySQL " + ("MGR" if mgr_ip else "主从" if config.get("_MODE") == "master_slave" else "单机"),
-        "# 日志保留 30 天 / 总量上限 5GB，mysql-log-clean.timer 每日 03:10 清理",
+        f"# 日志{common.log_policy_text(config)}，mysql-log-clean.timer 每日 03:10 清理",
         "[mysqld]",
         f"basedir={bp}",
         f"datadir={config['data_dir']}",
@@ -293,16 +293,24 @@ def _install_pkg(ssh, config):
 
 
 def _compat_libs(ssh, config):
-    """minimal 包客户端依赖 ncurses5/tinfo5，新系统（EL9/10）仅有 so.6：
-    在包私有 lib/private（客户端 RUNPATH 指向）建兼容软链，不动系统库。"""
+    """minimal 包客户端依赖 ncurses5/tinfo5，新系统（EL9/10、Ubuntu）仅有 so.6：
+    在包私有 lib/private（客户端 RUNPATH 指向）建兼容软链，不动系统库。
+    搜索路径覆盖 rhel(/usr/lib64) 与 debian 多架构(/usr/lib/x86_64-linux-gnu)。"""
     bp = config["prefix"]
     ok, msg = common.run_cmds(ssh, [
         f"mkdir -p {bp}/lib/private",
         f"for lib in ncurses tinfo; do "
         f"if ldd {bp}/bin/mysql 2>/dev/null | grep -q \"lib$lib.so.5 => not found\"; then "
-        f"src=$(ls /usr/lib64/lib$lib.so.6* 2>/dev/null | head -1); "
+        f"src=$(ls /usr/lib64/lib$lib.so.6* /usr/lib/x86_64-linux-gnu/lib$lib.so.6* "
+        f"/lib/x86_64-linux-gnu/lib$lib.so.6* 2>/dev/null | head -1); "
         f"test -n \"$src\" && ln -sf \"$src\" {bp}/lib/private/lib$lib.so.5; fi; done",
+        # Ubuntu 24.04+ t64  transition：libaio1t64 仅提供 libaio.so.1t64，同样建私有兼容软链
+        f"if ldd {bp}/bin/mysqld 2>/dev/null | grep -q 'libaio.so.1 => not found'; then "
+        f"src=$(ls /usr/lib64/libaio.so.1* /usr/lib/x86_64-linux-gnu/libaio.so.1* "
+        f"/lib/x86_64-linux-gnu/libaio.so.1* 2>/dev/null | head -1); "
+        f"test -n \"$src\" && ln -sf \"$src\" {bp}/lib/private/libaio.so.1; fi",
         f"ldd {bp}/bin/mysql 2>/dev/null | grep -q 'not found' && exit 1 || exit 0",
+        f"ldd {bp}/bin/mysqld 2>/dev/null | grep -q 'not found' && exit 1 || exit 0",
     ])
     return ok, msg or "mysql 客户端兼容库缺失（ncurses/tinfo so.5）"
 
@@ -666,7 +674,7 @@ def query_status(config):
         ["配置文件", f"{bp}/my.cnf"], ["数据目录", f"{bp}/data"],
         ["日志目录", f"{bp}/logs"],
         ["复制账号", REPL_USER],
-        ["日志清理", "mysql-log-clean.timer（保留 30 天 / 上限 5GB）"]]})
+        ["日志清理", f"mysql-log-clean.timer（{common.log_policy_text(config)}）"]]})
     return out
 
 
@@ -690,7 +698,7 @@ BUNDLE = {
     }],
     "rpms": DEPS,
     "manifest": lambda p: {"mysql_version": p.get("version") or DEFAULT_VERSION},
-    "name": lambda p, el: (f"mysql-offline-{p.get('version') or DEFAULT_VERSION}-el{el}-"
+    "name": lambda p, el: (f"mysql-offline-{p.get('version') or DEFAULT_VERSION}-{el}-"
                            f"{datetime.now().strftime('%Y%m%d')}.tar.gz"),
 }
 

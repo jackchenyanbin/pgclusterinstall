@@ -31,6 +31,7 @@ def run_deploy(spec, mode, config, ctx):
             ok = mspec["deploy"](config)
             if ok and not ctx.cancelled:
                 _install_log_cleanup(spec, config, ctx, hosts)
+                _install_log_rotate(spec, config, ctx, hosts)
         if ctx.cancelled:
             ctx.emit("done", success=False, cancelled=True)
             return False
@@ -52,24 +53,48 @@ def run_deploy(spec, mode, config, ctx):
 
 
 def _install_log_cleanup(spec, config, ctx, hosts):
-    """部署成功后逐机安装日志清理（保留 30 天 / 上限 5GB）；失败仅告警。"""
+    """部署成功后逐机安装日志清理；保留策略取表单 log_keep_days/log_max_mb（缺省 7 天/1024MB），失败仅告警。"""
     log_dirs_fn = spec.get("log_dirs")
     if not log_dirs_fn:
         return
     dirs = log_dirs_fn(config)
     script_dir = spec.get("script_dir", lambda c: "/opt/scripts")(config)
     comp = spec["key"]
+    keep_days = int(config.get("log_keep_days") or common.LOG_KEEP_DAYS)
+    max_mb = int(config.get("log_max_mb") or common.LOG_MAX_MB)
     for h in hosts:
         ssh = common.ssh_for(config, h)
         if ssh is None:
             ctx.log(f"⚠️ {h} 日志清理安装失败：SSH 连接失败", level="warn")
             continue
-        ok, msg = common.setup_log_cleanup(ssh, comp, dirs, script_dir)
+        ok, msg = common.setup_log_cleanup(ssh, comp, dirs, script_dir,
+                                           keep_days=keep_days, max_mb=max_mb)
         ssh.close()
         if ok:
-            print(f"✅ {h} 日志清理已启用（{comp}-log-clean.timer）")
+            print(f"✅ {h} 日志清理已启用（{comp}-log-clean.timer，保留 {keep_days} 天 / 上限 {max_mb}MB）")
         else:
             ctx.log(f"⚠️ {h} 日志清理安装失败，请手动检查 {comp}-log-clean.timer: {msg}", level="warn")
+
+
+def _install_log_rotate(spec, config, ctx, hosts):
+    """部署成功后逐机安装日志切分（每日 00:00）；仅声明 log_rotate 的组件生效，失败仅告警。"""
+    rotate_fn = spec.get("log_rotate")
+    if not rotate_fn:
+        return
+    r = rotate_fn(config)
+    script_dir = spec.get("script_dir", lambda c: "/opt/scripts")(config)
+    comp = spec["key"]
+    for h in hosts:
+        ssh = common.ssh_for(config, h)
+        if ssh is None:
+            ctx.log(f"⚠️ {h} 日志切分安装失败：SSH 连接失败", level="warn")
+            continue
+        ok, msg = common.setup_log_rotate(ssh, comp, r["dirs"], script_dir, r["reopen"])
+        ssh.close()
+        if ok:
+            print(f"✅ {h} 日志切分已启用（{comp}-log-rotate.timer）")
+        else:
+            ctx.log(f"⚠️ {h} 日志切分安装失败，请手动检查 {comp}-log-rotate.timer: {msg}", level="warn")
 
 
 def run_teardown(spec, config, ctx):
@@ -80,6 +105,10 @@ def run_teardown(spec, config, ctx):
         td = spec["teardown"]
         if callable(td):
             td = td(config)
+        td = dict(td)
+        if spec.get("script_dir"):
+            sd = spec["script_dir"]
+            td.setdefault("script_dir", sd(config) if callable(sd) else sd)
         with context.capture_stdout(ctx):
             ok = common.teardown_hosts(config, ctx, td)
         ctx.emit("done", success=bool(ok))

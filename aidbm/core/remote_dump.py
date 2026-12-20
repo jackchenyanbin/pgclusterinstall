@@ -1342,6 +1342,19 @@ def transfer_params(task: dict) -> dict:
     }
 
 
+def _mysql_client_cnf(task: dict, user: str, pw: str) -> bytes:
+    """生成远端 mysql/mysqldump 用的 [client] 凭据 cnf 内容（统一写点）。
+
+    OceanBase 不支持 SSL，而 Ubuntu 26.04 的 mariadb 客户端默认强制 SSL
+    （真机确证 ERROR 2026），须 skip-ssl；用 loose- 前缀让不认识该项的
+    MySQL 客户端（如 8.4+）安全忽略而不是报 unknown variable。
+    """
+    txt = "[client]\nuser=%s\npassword=%s\n" % (user, pw)
+    if (task.get("db_type") or "").lower() == "oceanbase":
+        txt += "loose-skip-ssl\n"
+    return txt.encode("utf-8")
+
+
 def _resolve_mysql_dump_bin(client, task: dict, remote_cnf: str) -> str:
     """探测远端 mysqldump 真实路径，并按 MySQL/MariaDB 风味自动校正。
 
@@ -1445,6 +1458,17 @@ def _build_mysql_dump_shell(client, task: dict, ssh_host: dict, mysqldump_bin: s
     # 按**目标端真实风味**纠偏参数：任务登记成 mysql 但实例其实是 MariaDB 时，
     # 这里必须剔掉 MariaDB 的 mysqldump 不认识的参数，否则 rc=7 必失败。
     flavor = _remote_server_flavor(client, task, mysqldump_bin, remote_cnf)
+    # 客户端风味同样决定参数兼容性：Ubuntu 的 mysqldump 实为 mariadb-dump，
+    # 即使目标端是 MySQL/OceanBase 也不认 --set-gtid-purged（真机确证 rc=7）。
+    try:
+        from core.engines.file import _ssh_exec_pipe as _sep_cf
+        _co, _ce, _crc = _sep_cf(client, _wrap_login(
+            f"{shlex.quote(mysqldump_bin)} --version 2>/dev/null"), timeout=30)
+        _ctxt = _co.decode("utf-8", "replace") if isinstance(_co, bytes) else str(_co or "")
+        if "mariadb" in _ctxt.lower():
+            flavor = "mariadb"
+    except Exception:  # noqa: BLE001 - 探测失败按服务端风味继续
+        pass
     if flavor == "mariadb" and "--set-gtid-purged" in (extra_args or ""):
         extra_args = " ".join(
             a for a in (extra_args or "").split()
@@ -1527,7 +1551,8 @@ def _build_mysql_dump_shell(client, task: dict, ssh_host: dict, mysqldump_bin: s
             _maj, _min = (int(_m.group(1)), int(_m.group(2))) if _m else (8, 0)
         except Exception:
             _maj, _min, _vres = (8, 0), ""
-        if (_maj, _min) >= (5, 6) and "mariadb" not in _vres.lower():
+        if (_maj, _min) >= (5, 6) and "mariadb" not in _vres.lower() \
+                and flavor != "mariadb":
             args.append("--set-gtid-purged=OFF")
 
     shell = "set -o pipefail; " + " ".join(shlex.quote(a) for a in args)
@@ -1582,7 +1607,7 @@ def _remote_mysql_dump(task: dict, ssh_host: dict, compress: int, extra_args: st
     # 用二进制写，避免 Windows \r\n 被传到远端导致 mysql 客户端解析失败
     fd = os.open(cnf_local, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as f:
-        f.write(f"[client]\nuser={user}\npassword={pw}\n".encode("utf-8"))
+        f.write(_mysql_client_cnf(task, user, pw))
     # 凭据文件曾写死 /tmp/bk_rdump.cnf：同一台数据库服务器并发跑两个 MySQL
     # 备份时，后写者覆盖先写者 → 两个任务共用同一份账号密码（认证失败或连到
     # 别人的实例）。改为任务级唯一路径，并落在任务暂存目录（/tmp 是 tmpfs 时
@@ -3759,7 +3784,7 @@ def remote_db_dump_stream_to_file(task: dict, ssh_host: dict, db_type: str,
     pw = db.decrypt_secret(task.get("password") or "")
     fd = os.open(cnf_local, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as f:
-        f.write(("[client]\nuser=%s\npassword=%s\n" % (user, pw)).encode("utf-8"))
+        f.write(_mysql_client_cnf(task, user, pw))
     # 任务级唯一凭据文件（固定名会让并发任务互相覆盖），落脚本目录
     remote_cnf = _cred_cnf_path(client, task, "rdump")
     part = str(final_path) + ".part"
@@ -3828,7 +3853,7 @@ def _remote_mysql_dump_to_file(task: dict, ssh_host: dict, final_path: str,
     pw = db.decrypt_secret(task.get("password") or "")
     fd = os.open(cnf_local, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as f:
-        f.write(f"[client]\nuser={user}\npassword={pw}\n".encode("utf-8"))
+        f.write(_mysql_client_cnf(task, user, pw))
     remote_cnf = _cred_cnf_path(client, task, "rdump")
     sftp.put(cnf_local, remote_cnf)
     try:
@@ -4888,7 +4913,7 @@ def _remote_list_mysql_databases(task: dict, ssh_host: dict) -> list:
     pw = db.decrypt_secret(task.get("password") or "")
     fd = os.open(cnf_local, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as f:
-        f.write(f"[client]\nuser={user}\npassword={pw}\n".encode("utf-8"))
+        f.write(_mysql_client_cnf(task, user, pw))
     remote_cnf = _cred_cnf_path(client, task, "list")
     try:
         sftp.put(cnf_local, remote_cnf)
@@ -4999,7 +5024,7 @@ def _remote_mysql_restore(task: dict, ssh_host: dict, dump_bytes: bytes) -> None
     # 用二进制写，避免 Windows \r\n 传到远端导致 mysql 客户端解析失败
     fd = os.open(cnf_local, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as f:
-        f.write(f"[client]\nuser={user}\npassword={pw}\n".encode("utf-8"))
+        f.write(_mysql_client_cnf(task, user, pw))
     remote_cnf = _cred_cnf_path(client, task, "rrestore")
     try:
         sftp.put(cnf_local, remote_cnf)
@@ -5242,7 +5267,7 @@ def _remote_mysql_restore_tar(task: dict, ssh_host: dict, dump_bytes: bytes) -> 
     cnf_local = tempfile.mktemp(suffix=".cnf")
     fd = os.open(cnf_local, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as f:
-        f.write(f"[client]\nuser={user}\npassword={pw}\n".encode("utf-8"))
+        f.write(_mysql_client_cnf(task, user, pw))
     # 并发恢复同名会互相覆盖凭据文件（同远端 dump 的 bk_rdump.cnf 缺陷），
     # 加 pid 保证任务间隔离；脚本 trap 里已负责清理。
     remote_cnf = f"{stage_dir}/bp_mysql_restore_{os.getpid()}.cnf"

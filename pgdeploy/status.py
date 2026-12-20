@@ -49,10 +49,34 @@ def _http_json(url, timeout=5):
         return None
 
 
+def _pool_status(config, hosts):
+    """连接池状态（仅启用时）：逐机查 systemd active + 监听端口，失败不抛异常。"""
+    unit = "pgbouncer" if config.get("POOL_TYPE") == "pgbouncer" else "pgcat"
+    port = config.get("POOL_PORT", 6432)
+    nodes = []
+    for h in hosts:
+        rec = {"ip": h, "active": "unknown", "listening": False}
+        ssh = _ssh(config, h)
+        if ssh is None:
+            nodes.append(rec)
+            continue
+        _, out, _ = ssh.exec_cmd(f"systemctl is-active {unit}.service 2>/dev/null",
+                                 print_output=False, timeout=15)
+        rec["active"] = (out or "").strip() or "inactive"
+        _, out, _ = ssh.exec_cmd(
+            f"ss -lnt 2>/dev/null | grep -E ':{port} ' >/dev/null && echo yes", print_output=False, timeout=15)
+        rec["listening"] = (out or "").strip() == "yes"
+        ssh.close()
+        nodes.append(rec)
+    return {"enabled": True, "type": config.get("POOL_TYPE", "pgcat"),
+            "port": port, "pool_mode": config.get("POOL_MODE"), "nodes": nodes}
+
+
 def query_status(config):
     """返回结构化集群状态 dict（查询失败不抛异常，逐项标注）。"""
     mode = config.get("_MODE", "single")
-    result = {"mode": mode, "nodes": [], "replication": [], "etcd": None, "patroni": None}
+    result = {"mode": mode, "nodes": [], "replication": [], "etcd": None,
+              "patroni": None, "pool": None}
     if mode == "single":
         hosts = [config.get("MASTER_IP")]
     elif mode == "master_slave":
@@ -120,6 +144,8 @@ def query_status(config):
                     print_output=False, timeout=30)
                 result["etcd"] = out.strip()
                 ssh.close()
+    if config.get("POOL_ENABLED"):
+        result["pool"] = _pool_status(config, hosts)
     return result
 
 

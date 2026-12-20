@@ -14,6 +14,7 @@ import getpass
 import socket
 import subprocess
 import re
+import shlex
 import time
 from datetime import datetime
 
@@ -148,6 +149,7 @@ from paramiko.ssh_exception import SSHException, NoValidConnectionsError
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 
 from . import context as _ctx
+from . import os_family
 
 # 离线部署开关与逐机凭据表（由引擎在部署前注入）
 OFFLINE = False
@@ -250,6 +252,9 @@ class SSHClient:
         self.password = password
         self.port = port
         self.timeout = timeout
+        # 非 root 账号（openSUSE/Ubuntu 默认禁 root 登录）：exec_cmd/upload_file 透明提权，
+        # 与 SudoSSH 同语义；root 账号 _sudo=False，行为与原实现完全一致。
+        self._sudo = user != "root"
         self.ssh = None
         self.sftp = None
         self.log_file = os.path.join(LOG_BASE_DIR, f"{host}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
@@ -292,8 +297,15 @@ class SSHClient:
         :param timeout: 命令超时秒数（默认使用连接超时）
         :return: (执行状态, 标准输出, 标准错误) 状态0为成功，非0失败
         """
-        if sudo:
-            cmd = f"echo {self.password} | sudo -S {cmd}"
+        # 非 root：整体交给 root bash -c（heredoc/多行/管道安全），透明提权；
+        # root 显式 sudo：保持历史 `sudo -S` 语义。日志/打印记录原始 cmd，不落 sudo 与密码。
+        if self._sudo:
+            real_cmd = (f"echo {shlex.quote(self.password)} | "
+                        f"sudo -S -p '' bash -c {shlex.quote(cmd)}")
+        elif sudo:
+            real_cmd = f"echo {shlex.quote(self.password)} | sudo -S {cmd}"
+        else:
+            real_cmd = cmd
         _ctx.check_cancel()
         
         # 记录执行的命令
@@ -303,7 +315,7 @@ class SSHClient:
                 f.write(log_msg)
         
         try:
-            stdin, stdout, stderr = self.ssh.exec_command(cmd, timeout=timeout or self.timeout)
+            stdin, stdout, stderr = self.ssh.exec_command(real_cmd, timeout=timeout or self.timeout)
             stdout_data = stdout.read().decode("utf-8", errors="ignore").strip()
             stderr_data = stderr.read().decode("utf-8", errors="ignore").strip()
             exit_code = stdout.channel.recv_exit_status()
@@ -347,9 +359,20 @@ class SSHClient:
             print(Fore.RED + f"❌ 本地文件不存在：{local_path}")
             return False
         try:
-            # 先创建远程目录
-            self.exec_cmd(f"mkdir -p {os.path.dirname(remote_path)}", print_output=False)
-            self.sftp.put(local_path, remote_path)
+            if self._sudo:
+                # 非 root：sftp 仅能写 cyb 可达路径，先传 /tmp 再 sudo mv 到目标（含建目录）
+                tmp = f"/tmp/.dk-up-{os.getpid()}-{os.path.basename(remote_path)}"
+                self.sftp.put(local_path, tmp)
+                code, _, _ = self.exec_cmd(
+                    f"mkdir -p {shlex.quote(os.path.dirname(remote_path))} "
+                    f"&& mv -f {shlex.quote(tmp)} {shlex.quote(remote_path)}", print_output=False)
+                if code != 0:
+                    print(Fore.RED + f"❌ 上传 mv 失败 {self.host}:{remote_path}")
+                    return False
+            else:
+                # 先创建远程目录
+                self.exec_cmd(f"mkdir -p {os.path.dirname(remote_path)}", print_output=False)
+                self.sftp.put(local_path, remote_path)
             print(Fore.GREEN + f"✅ 成功上传 {local_path} 到 {self.host}:{self.port}:{remote_path}")
             return True
         except Exception as e:
@@ -362,6 +385,39 @@ class SSHClient:
             self.sftp.close()
         if self.ssh:
             self.ssh.close()
+
+
+class SudoSSH:
+    """非 root SSH 账号的透明 sudo 包装（Ubuntu 等默认禁 root 登录）。
+
+    命令整体交给 root bash -c 执行（heredoc/多行命令安全），上传经 /tmp 中转
+    后 sudo mv 到目标路径；其余属性透传原 SSHClient。
+    deploykit.common 与离线制包管线（os_family.collect_os_pkgs）共用。
+    """
+
+    def __init__(self, ssh):
+        self._ssh = ssh
+
+    def exec_cmd(self, cmd, sudo=False, print_output=True, log_to_file=True, timeout=None):
+        wrapped = (f"echo {shlex.quote(self._ssh.password)} | "
+                   f"sudo -S -p '' bash -c {shlex.quote(cmd)}")
+        return self._ssh.exec_cmd(wrapped, print_output=print_output,
+                                  log_to_file=log_to_file, timeout=timeout)
+
+    def upload_file(self, local_path, remote_path):
+        tmp = f"/tmp/.dk-up-{os.getpid()}-{os.path.basename(remote_path)}"
+        if not self._ssh.upload_file(local_path, tmp):
+            return False
+        code, _, _ = self.exec_cmd(
+            f"mkdir -p {shlex.quote(os.path.dirname(remote_path))} "
+            f"&& mv -f {shlex.quote(tmp)} {shlex.quote(remote_path)}", print_output=False)
+        return code == 0
+
+    def close(self):
+        self._ssh.close()
+
+    def __getattr__(self, name):
+        return getattr(self._ssh, name)
 
 # 基础工具函数
 def print_menu():
@@ -814,7 +870,7 @@ def build_local_repo_cmd(local_repo_mount, yum_repo_file):
 
 def base_env_config(host, ssh_user, ssh_pass, ssh_port, local_repo_mount=DEFAULT_CONFIG["LOCAL_REPO_MOUNT"], yum_repo_file=DEFAULT_CONFIG["YUM_REPO_FILE"]):
     """
-    基础环境配置：关闭SELINUX/防火墙、配置本地yum源、安装基础依赖
+    基础环境配置：放宽SELINUX、配置本地yum源、安装基础依赖（防火墙保持启用，端口由 system_optimize 放行）
     :param host: 目标主机IP（localhost表示本机）
     :param ssh_user/ssh_pass/ssh_port: SSH账号密码和端口
     """
@@ -823,11 +879,24 @@ def base_env_config(host, ssh_user, ssh_pass, ssh_port, local_repo_mount=DEFAULT
     
     # 本机执行
     if host == "localhost" or host == local_ip:
+        info = os_family.detect_local()
+        if info and info["family"] == "unknown":
+            print(Fore.RED + f"❌ 不支持的操作系统: {info['pretty']}")
+            return False
+        if info and info["family"] != "rhel":
+            # debian/suse 本机：与远程分支同语义（无光盘 yum 源逻辑）
+            fam = info["family"]
+            lex = os_family.LocalExec()
+            for cmd in os_family.security_relax_cmds(fam):
+                lex.exec_cmd(cmd)
+            if not OFFLINE:
+                lex.exec_cmd(os_family.refresh_repo_cmd(fam))
+                os_family.install_pkgs(lex, fam, "expect wget lz4 tar")
+            print(Fore.GREEN + f"✅ {host} 基础环境配置完成")
+            return True
         cmds = [
             "setenforce 0 >/dev/null 2>&1 || true",
             "sed -i 's/SELINUX=enforcing/SELINUX=disabled/' /etc/selinux/config >/dev/null 2>&1 || true",
-            "systemctl stop firewalld >/dev/null 2>&1 || true",
-            "systemctl disable firewalld >/dev/null 2>&1 || true",
             build_local_repo_cmd(local_repo_mount, yum_repo_file),
         ]
         for cmd in cmds:
@@ -843,22 +912,35 @@ def base_env_config(host, ssh_user, ssh_pass, ssh_port, local_repo_mount=DEFAULT
     if not ssh.connect():
         return False
     
-    cmds = [
-        "setenforce 0 >/dev/null 2>&1 || true",
-        "sed -i 's/SELINUX=enforcing/SELINUX=disabled/' /etc/selinux/config >/dev/null 2>&1 || true",
-        "systemctl stop firewalld >/dev/null 2>&1 || true",
-        "systemctl disable firewalld >/dev/null 2>&1 || true",
-    ]
-    # 离线模式：本地 RPM 源已由离线准备阶段建好，不再切换光盘源
-    if not OFFLINE:
-        cmds.append(build_local_repo_cmd(local_repo_mount, yum_repo_file))
+    info = os_family.detect(ssh)
+    fam = info["family"]
+    if fam == "unknown":
+        ssh.close()
+        print(Fore.RED + f"❌ 不支持的操作系统: {info['pretty']}")
+        return False
     
-    for cmd in cmds:
-        exit_code, _, _ = ssh.exec_cmd(cmd, print_output=False)
-        if exit_code != 0:
-            ssh.close()
-            print(Fore.RED + f"❌ {host} 基础环境配置失败")
-            return False
+    if fam == "rhel":
+        cmds = [
+            "setenforce 0 >/dev/null 2>&1 || true",
+            "sed -i 's/SELINUX=enforcing/SELINUX=disabled/' /etc/selinux/config >/dev/null 2>&1 || true",
+        ]
+        # 离线模式：本地 RPM 源已由离线准备阶段建好，不再切换光盘源
+        if not OFFLINE:
+            cmds.append(build_local_repo_cmd(local_repo_mount, yum_repo_file))
+        
+        for cmd in cmds:
+            exit_code, _, _ = ssh.exec_cmd(cmd, print_output=False)
+            if exit_code != 0:
+                ssh.close()
+                print(Fore.RED + f"❌ {host} 基础环境配置失败")
+                return False
+    else:
+        # debian/suse：无光盘 yum 源逻辑（RHEL 专属），放宽安全模块 + 刷新包缓存 + 基础工具
+        for cmd in os_family.security_relax_cmds(fam):
+            ssh.exec_cmd(cmd, print_output=False)
+        if not OFFLINE:
+            ssh.exec_cmd(os_family.refresh_repo_cmd(fam), print_output=False)
+            os_family.install_pkgs(ssh, fam, "expect wget lz4 tar")
     
     ssh.close()
     print(Fore.GREEN + f"✅ {host} 基础环境配置完成")
@@ -986,11 +1068,10 @@ net.core.netdev_max_backlog = 262144
     ssh.exec_cmd("sed -i 's/#RemoveIPC=no/RemoveIPC=no/g' /etc/systemd/logind.conf", print_output=False)
     ssh.exec_cmd("systemctl daemon-reload && systemctl restart systemd-logind", print_output=False)
     
-    # 5. 开放防火墙端口
-    for port in firewall_ports:
-        ssh.exec_cmd(f"firewall-cmd --zone=public --add-port={port}/tcp --permanent >/dev/null 2>&1 || true", print_output=False)
-    ssh.exec_cmd("firewall-cmd --reload >/dev/null 2>&1 || true", print_output=False)
-    ssh.exec_cmd("sed -i 's/^AllowZoneDrifting=yes/AllowZoneDrifting=no/' /etc/firewalld/fireflld.conf || true", print_output=False)
+    # 5. 开放防火墙端口（按 OS 家族分发：rhel/suse 用 firewalld，debian 用 ufw）
+    fam = os_family.detect(ssh)["family"]
+    for cmd in os_family.firewall_open_cmds(fam, firewall_ports, drifting_fix=True):
+        ssh.exec_cmd(cmd, print_output=False)
     
     ssh.close()
     print(Fore.GREEN + f"✅ {host} 系统参数优化完成")
@@ -1010,24 +1091,25 @@ def install_pg_deps(host, ssh_user, ssh_pass, ssh_port, soft_dir=DEFAULT_CONFIG[
     # 创建软件目录
     ssh.exec_cmd(f"mkdir -p {soft_dir}", print_output=False)
     
-    # 按发行版主版本号选择依赖包列表（EL7 与 EL8+ 的包名不同）
-    _, rel_ver, _ = ssh.exec_cmd(". /etc/os-release 2>/dev/null; echo ${VERSION_ID%%.*}", print_output=False)
-    try:
-        major = int(rel_ver.strip())
-    except ValueError:
-        major = 0
-    deps = DEFAULT_CONFIG["PG_COMPILE_DEPS"] if major and major <= 7 else PG_COMPILE_DEPS_EL8
+    # 按 OS 家族选择依赖包列表（rhel 内部保留 EL7/EL8+ 区分，deb/suse 自动映射包名）
+    info = os_family.detect(ssh)
+    fam = info["family"]
+    if fam == "unknown":
+        ssh.close()
+        print(Fore.RED + f"❌ 不支持的操作系统: {info['pretty']}")
+        return False
+    deps = os_family.pg_compile_deps(fam, info["major"])
     
-    # --skip-broken：忽略当前发行版不存在的包名，避免整批依赖安装失败
-    # 离线模式：依赖已由离线准备阶段从本地 RPM 源安装，此处仅校验工具链
+    # rhel 用 --skip-broken 忽略不存在的包名；apt/zypper 整批失败时逐包兜底
+    # 离线模式：依赖已由离线准备阶段从本地包源安装，此处仅校验工具链
     if not OFFLINE:
-        ssh.exec_cmd(f"yum install -y --skip-broken {deps} >/dev/null 2>&1", print_output=False)
+        os_family.install_pkgs(ssh, fam, deps)
     
     # 校验编译工具链是否就位
     exit_code, _, _ = ssh.exec_cmd("gcc --version >/dev/null 2>&1 && make --version >/dev/null 2>&1", print_output=False)
     if exit_code != 0:
         ssh.close()
-        print(Fore.RED + f"❌ {host} 编译依赖安装失败（gcc/make 缺失），请检查 yum 源是否可用")
+        print(Fore.RED + f"❌ {host} 编译依赖安装失败（gcc/make 缺失），请检查系统包源是否可用")
         return False
     
     ssh.close()
@@ -1045,8 +1127,8 @@ def create_pg_user_and_dir(host, ssh_user, ssh_pass, ssh_port, pg_user=DEFAULT_C
     if not ssh.connect():
         return False
     
-    # 创建PG用户
-    ssh.exec_cmd(f"id {pg_user} >/dev/null 2>&1 || (groupadd {pg_user} && useradd -g {pg_user} {pg_user} && echo '{pg_pass}' | passwd --stdin {pg_user})", print_output=False)
+    # 创建PG用户（chpasswd 三家族通用，RHEL 上与原 passwd --stdin 等价）
+    ssh.exec_cmd(os_family.create_user_cmd(pg_user, pg_pass), print_output=False)
     
     # 创建PG基础目录（包括日志目录）
     dirs = [f"{pg_base_path}/data", f"{pg_base_path}/pg_archive", f"{pg_base_path}/pg_backup", 
@@ -1261,9 +1343,11 @@ def render_pg_conf(config, mode):
     tuning = pg_tuning_defaults(config)
     if mode == "master_slave":
         tuning.update(ms_repl_tuning(config))
+    keep = int(config.get("LOG_KEEP_DAYS") or LOG_KEEP_DAYS)
+    cap = int(config.get("LOG_MAX_MB") or LOG_MAX_MB)
     lines = ["# pgdeploy 调优段：部署时追加到 postgresql.conf 末尾（后值覆盖前值）",
              "# 未列出的参数保持 initdb 默认值；删除某行即恢复该参数默认值",
-             "# 日志清理：保留 30 天、总量上限 5GB（pg-log-clean.timer 每日 03:10 自动执行）"]
+             f"# 日志清理：保留 {keep} 天、总量上限 {cap}MB（pg-log-clean.timer 每日 03:10 自动执行）"]
     lines += [f"{k} = {v}" for k, v in tuning.items()]
     return "\n".join(lines) + "\n"
 
@@ -1293,27 +1377,28 @@ def render_slave_conf(config):
 
 
 # ============================================================
-# 日志清理：保留 30 天、总量上限 5GB（PG 原生 rotation 只滚动不删除）
+# 日志清理：默认保留 7 天、总量上限 1024MB，表单可自定义（PG 原生 rotation 只滚动不删除）
 # ============================================================
-LOG_KEEP_DAYS = 30
-LOG_MAX_GB = 5
+LOG_KEEP_DAYS = 7
+LOG_MAX_MB = 1024
 
 
 def setup_log_cleanup(host, ssh_user, ssh_pass, ssh_port, config):
     """安装日志清理脚本与 systemd timer（每日 03:10），三种模式通用。"""
-    print(Fore.CYAN + f"🧹 配置 {host} 日志清理（保留 {LOG_KEEP_DAYS} 天，上限 {LOG_MAX_GB}GB）...")
+    keep_days = int(config.get("LOG_KEEP_DAYS") or LOG_KEEP_DAYS)
+    max_mb = int(config.get("LOG_MAX_MB") or LOG_MAX_MB)
+    print(Fore.CYAN + f"🧹 配置 {host} 日志清理（保留 {keep_days} 天，上限 {max_mb}MB）...")
     ssh = SSHClient(host, ssh_user, ssh_pass, port=ssh_port)
     if not ssh.connect():
         return False
     data = config.get("PG_DATA_PATH", DEFAULT_CONFIG["PG_DATA_PATH"])
     script_dir = config.get("PG_SCRIPT_PATH", "/pgdb/scripts")
     script = f"{script_dir}/pg_log_clean.sh"
-    max_mb = LOG_MAX_GB * 1024
     # 先删超期文件；仍超容量则从最旧删起，始终保留最新一个（当前正在写入的日志）
     clean_script = f"""#!/bin/bash
-# PG 日志清理：保留 {LOG_KEEP_DAYS} 天，总量上限 {LOG_MAX_GB}GB（由 pg-log-clean.timer 每日调度）
+# PG 日志清理：保留 {keep_days} 天，总量上限 {max_mb}MB（由 pg-log-clean.timer 每日调度）
 LOG_DIR="{data}/log"
-KEEP_DAYS={LOG_KEEP_DAYS}
+KEEP_DAYS={keep_days}
 MAX_MB={max_mb}
 [ -d "$LOG_DIR" ] || exit 0
 find "$LOG_DIR" -maxdepth 1 -type f \\( -name '*.log' -o -name '*.csv' \\) -mtime +$KEEP_DAYS -delete
@@ -1327,7 +1412,7 @@ if [ "${{total:-0}}" -gt "$MAX_MB" ]; then
 fi
 """
     service = f"""[Unit]
-Description=PostgreSQL log cleanup (keep {LOG_KEEP_DAYS} days, max {LOG_MAX_GB}GB)
+Description=PostgreSQL log cleanup (keep {keep_days} days, max {max_mb}MB)
 
 [Service]
 Type=oneshot
@@ -1361,6 +1446,292 @@ WantedBy=timers.target
             return False
     ssh.close()
     print(Fore.GREEN + f"✅ {host} 日志清理已启用（pg-log-clean.timer）")
+    return True
+
+
+# ============================================================
+# 连接池（PgCat / PgBouncer）：部署成功后逐机安装，未启用则整段跳过（零回归）
+# ============================================================
+def _pool_backend_servers(config):
+    """按部署模式推导后端 (host, port, role) 列表，供两种 pooler 共用。"""
+    pg_port = int(config.get("PG_PORT", DEFAULT_CONFIG["PG_PORT"]))
+    mode = config.get("_MODE", "single")
+    if mode == "master_slave":
+        servers = [(config["MASTER_IP"], pg_port, "primary")]
+        servers += [(ip, pg_port, "replica") for ip in config.get("SLAVE_IPS", [])]
+        return servers
+    if mode == "ha":
+        # HA：所有节点列为 primary，由 pooler 健康检查/ban 自动剔除不可写节点
+        return [(ip, pg_port, "primary") for ip in config.get("NODE_IPS", [])] or \
+               [("127.0.0.1", pg_port, "primary")]
+    return [("127.0.0.1", pg_port, "primary")]
+
+
+def render_pgcat_toml(config):
+    """渲染 pgcat.toml（TOML）。参数词汇按 PgCat 实际 schema 映射。"""
+    port = config.get("POOL_PORT", 6432)
+    user = config.get("PG_USER", DEFAULT_CONFIG["PG_USER"])
+    pw = config.get("PG_PASS", "")
+    mode = config.get("POOL_MODE", "transaction")
+    size = config.get("POOL_SIZE", 20)
+    role = config.get("POOL_DEFAULT_ROLE", "primary")
+    servers = _pool_backend_servers(config)
+    srv = ",\n    ".join(f'["{h}", {p}, "{r}"]' for h, p, r in servers)
+    return f"""# pgcat.toml —— 由 pgdeploy 自动生成（PgCat 连接池）
+[general]
+host = "0.0.0.0"
+port = {port}
+connect_timeout = {config.get('POOL_CONNECT_TIMEOUT', 5000)}
+idle_client_timeout = {config.get('POOL_IDLE_TIMEOUT', 30000)}
+healthcheck_timeout = 1000
+ban_time = {config.get('POOL_BAN_TIME', 60)}
+enable_prometheus_exporter = false
+admin_username = "{user}"
+admin_password = "{pw}"
+
+[pools.pg]
+pool_mode = "{mode}"
+default_role = "{role}"
+
+[pools.pg.users.0]
+username = "{user}"
+password = "{pw}"
+pool_size = {size}
+
+[pools.pg.shards.0]
+servers = [
+    {srv}
+]
+database = "postgres"
+"""
+
+
+def render_pgbouncer_ini(config):
+    """渲染 pgbouncer.ini（INI）。PgBouncer 专有项直用；PgCat 专有项（default_role/ban_time）忽略。"""
+    pg_port = int(config.get("PG_PORT", DEFAULT_CONFIG["PG_PORT"]))
+    port = config.get("POOL_PORT", 6432)
+    user = config.get("PG_USER", DEFAULT_CONFIG["PG_USER"])
+    pw = config.get("PG_PASS", "")
+    mode = config.get("POOL_MODE", "transaction")
+    pool_dir = (config.get("PG_BASE_PATH", DEFAULT_CONFIG["PG_BASE_PATH"]).rstrip("/") or "/pgdb") + "/pool"
+    servers = _pool_backend_servers(config)
+    # PgBouncer 后端以单个 host 定义（多 host 逗号分隔做容灾）；取 primary 作主，其余同库并列
+    db = config.get("POOL_DB_NAME", "postgres")
+    lines, seen = [], set()
+    for h, p, r in servers:
+        if (h, p) in seen:
+            continue
+        seen.add((h, p))
+        lines.append(f"{db} = host={h} port={p} dbname={db} user={user} password={pw}")
+    databases = "\n".join(lines)
+    conn_s = max(1, int(config.get("POOL_CONNECT_TIMEOUT", 5000)) // 1000)
+    idle_s = max(1, int(config.get("POOL_IDLE_TIMEOUT", 30000)) // 1000)
+    query_ms = int(config.get("POOL_QUERY_TIMEOUT", 0))
+    query_s = query_ms // 1000 if query_ms > 0 else 0
+    return f"""; pgbouncer.ini —— 由 pgdeploy 自动生成（PgBouncer 连接池）
+[databases]
+{databases}
+
+[pgbouncer]
+listen_addr = 0.0.0.0
+listen_port = {port}
+auth_type = md5
+auth_file = {pool_dir}/userlist.txt
+pool_mode = {mode}
+min_pool_size = {config.get('POOL_MIN_SIZE', 0)}
+default_pool_size = {config.get('POOL_SIZE', 20)}
+max_client_conn = {config.get('POOL_MAX_CLIENT', 1000)}
+connect_timeout = {conn_s}
+server_idle_timeout = {idle_s}
+query_timeout = {query_s}
+ignore_startup_parameters = extra_float_digits, options
+admin_users = {user}
+"""
+
+
+def render_pgbouncer_userlist(config):
+    user = config.get("PG_USER", DEFAULT_CONFIG["PG_USER"])
+    pw = config.get("PG_PASS", "")
+    return f'"{user}" "{pw}"\n'
+
+
+def _resolve_pool_binary(config):
+    """PgCat 二进制：POOL_PACKAGE 显式路径优先，否则 data/packages 缓存中按名探测。"""
+    pkg = config.get("POOL_PACKAGE") or ""
+    if pkg and os.path.exists(pkg):
+        return pkg
+    cache = os.path.join(os.environ.get("PG_DEPLOY_DATA_DIR", "data"), "packages")
+    if os.path.isdir(cache):
+        for cand in sorted(os.listdir(cache), reverse=True):
+            low = cand.lower()
+            if "pgcat" in low and (low.endswith("-linux-musl") or low.endswith("-linux-gnu")
+                                   or re.match(r".*pgcat.*linux.*x86_64", low)):
+                return os.path.join(cache, cand)
+    return ""
+
+
+# 按 CPU 自动计算后端池大小（可选开关 POOL_AUTO_SIZE）：pool_size ≈ 核数×factor，且 < max_connections
+POOL_AUTOSIZE_FACTOR = 2      # 经验系数：后端池大小 ≈ 目标机 CPU 核数 × 2
+POOL_AUTOSIZE_RESERVE = 10    # 为超级用户/维护连接预留，池大小上限 = max_connections - 该值
+
+
+def _auto_pool_size_calc(cores, max_conn, factor=POOL_AUTOSIZE_FACTOR, reserve=POOL_AUTOSIZE_RESERVE):
+    """纯计算：min(核数×factor, max_connections − reserve)，下限 1（供探测与静态测试复用）。"""
+    cores, max_conn = int(cores), int(max_conn)
+    upper = (max_conn - reserve) if max_conn > reserve else 1
+    return max(1, min(cores * int(factor), upper))
+
+
+def _probe_auto_pool_size(ssh, config):
+    """逐机探测 nproc×factor 且 < max_connections，返回计算值；核数探测失败返回 None。
+
+    max_connections 优先 psql 查目标机实际值（沿用 status._psql 引号范式）；
+    psql 不可达时回退引擎已知调优目标（HA=200，其余=1000）。
+    """
+    try:
+        _, out, _ = ssh.exec_cmd("nproc", print_output=False, timeout=15)
+        cores = int((out or "0").strip() or "0")
+    except (ValueError, TypeError):
+        cores = 0
+    if cores <= 0:
+        return None
+    max_conn = 0
+    try:
+        pg_home = config.get("PG_HOME", DEFAULT_CONFIG["PG_HOME"])
+        pg_port = int(config.get("PG_PORT", DEFAULT_CONFIG["PG_PORT"]))
+        pg_user = config.get("PG_USER", DEFAULT_CONFIG["PG_USER"])
+        pw = config.get("PG_PASS", "")
+        code, out, _ = ssh.exec_cmd(
+            f"su - {pg_user} -c \"PGPASSWORD={pw} {pg_home}/bin/psql -h 127.0.0.1 -p {pg_port} "
+            f"-d postgres -tAc \\\"show max_connections\\\"\"", print_output=False, timeout=30)
+        if code == 0:
+            max_conn = int((out or "0").strip() or "0")
+    except (ValueError, TypeError):
+        max_conn = 0
+    if max_conn <= 0:
+        max_conn = 200 if config.get("_MODE") == "ha" else 1000
+    return _auto_pool_size_calc(cores, max_conn)
+
+
+def setup_pg_pool(host, ssh_user, ssh_pass, ssh_port, config):
+    """部署成功后安装并启用连接池（逐机独立）。未启用直接返回 True，不改动原流程。
+
+    - PgCat：从控制端缓存/上传的静态二进制部署（无二进制则告警跳过，不阻断部署）；
+    - PgBouncer：走发行版包管理器安装（缺包同样告警跳过）。
+    两者统一写独立 systemd 单元 + 配置到 {base}/pool，卸载随 /pgdb 一并清理。
+    """
+    if not config.get("POOL_ENABLED"):
+        return True
+    ptype = config.get("POOL_TYPE", "pgcat")
+    port = config.get("POOL_PORT", 6432)
+    base = (config.get("PG_BASE_PATH", DEFAULT_CONFIG["PG_BASE_PATH"]).rstrip("/") or "/pgdb")
+    pool_dir = f"{base}/pool"
+    pg_user = config.get("PG_USER", DEFAULT_CONFIG["PG_USER"])
+    print(Fore.CYAN + f"🏊 配置 {host} 连接池（{ptype}，监听 {port}）...")
+    ssh = SSHClient(host, ssh_user, ssh_pass, port=ssh_port)
+    if not ssh.connect():
+        return False
+    info = os_family.detect(ssh)
+    fam = info["family"]
+    binary = ""
+    if ptype == "pgbouncer":
+        os_family.install_pkgs(ssh, fam, "pgbouncer")
+        code, binary, _ = ssh.exec_cmd("command -v pgbouncer", print_output=False)
+        binary = binary.strip()
+        if code != 0 or not binary:
+            ssh.close()
+            print(Fore.YELLOW + f"⚠️  {host} 未能安装 pgbouncer（{info['pretty']} 默认源无该包），"
+                                f"跳过连接池安装，不影响 PG 部署结果")
+            return False
+    else:  # pgcat
+        local = _resolve_pool_binary(config)
+        if not local:
+            ssh.close()
+            print(Fore.YELLOW + f"⚠️  未找到 PgCat 二进制（请在表单指定或在 data/packages 预置 "
+                                f"pgcat-*-linux-musl），跳过 {host} 连接池安装，不影响 PG 部署结果")
+            return False
+        remote = f"{pool_dir}/bin/pgcat"
+        ssh.exec_cmd(f"mkdir -p {pool_dir}/bin", print_output=False)
+        if not ssh.upload_file(local, remote):
+            ssh.close()
+            print(Fore.YELLOW + f"⚠️  {host} PgCat 二进制上传失败，跳过连接池安装")
+            return False
+        ssh.exec_cmd(f"chmod 0755 {remote}", print_output=False)
+        binary = remote
+
+    # 按 CPU 自动计算后端池大小（可选开关）：覆盖手填 POOL_SIZE，探测失败回退手填值
+    if config.get("POOL_AUTO_SIZE"):
+        eff = _probe_auto_pool_size(ssh, config)
+        if eff:
+            # pgbouncer：后端池大小不得超过 max_client_conn。validate_pool 仅在 build 阶段
+            # 按手填值校验 max_client_conn ≥ pool_size，自动值需再钳制，避免生成
+            # default_pool_size > max_client_conn 的 pgbouncer.ini 导致 PgBouncer 拒启。
+            if ptype == "pgbouncer" and config.get("POOL_MAX_CLIENT"):
+                eff = min(eff, int(config["POOL_MAX_CLIENT"]))
+            config = {**config, "POOL_SIZE": eff}
+            print(Fore.CYAN + f"🏊 {host} 自动计算后端池大小 = {eff}"
+                              f"（核数×{POOL_AUTOSIZE_FACTOR}，上限 < max_connections）")
+        else:
+            print(Fore.YELLOW + f"⚠️  {host} CPU 核数探测失败，连接池大小保持手填值 {config.get('POOL_SIZE')}")
+
+    # 配置文件
+    if ptype == "pgbouncer":
+        ini = render_pgbouncer_ini(config)
+        userlist = render_pgbouncer_userlist(config)
+        files = [(f"{pool_dir}/pgbouncer.ini", ini, 'PBCEOF'),
+                 (f"{pool_dir}/userlist.txt", userlist, 'PBUDEF')]
+        unit = f"""[Unit]
+Description=PgBouncer connection pooler (pgdeploy)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart={binary} {pool_dir}/pgbouncer.ini
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=10000
+
+[Install]
+WantedBy=multi-user.target
+"""
+        # 确保 pgbouncer 系统用户存在（包一般自带；缺失时创建服务账号）
+        ssh.exec_cmd(os_family.create_user_cmd("pgbouncer", config.get("PG_PASS", "pgbouncer")),
+                     print_output=False)
+        files.append(("/usr/lib/systemd/system/pgbouncer.service", unit, 'PBUDEF'))
+    else:
+        conf = render_pgcat_toml(config)
+        files = [(f"{pool_dir}/pgcat.toml", conf, 'PCTOMLEOF')]
+        unit = f"""[Unit]
+Description=PgCat connection pooler (pgdeploy)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart={binary} {pool_dir}/pgcat.toml
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=10000
+
+[Install]
+WantedBy=multi-user.target
+"""
+        files.append(("/usr/lib/systemd/system/pgcat.service", unit, 'PCUNITEOF'))
+
+    for path, content, marker in files:
+        ssh.exec_cmd(f"mkdir -p $(dirname {path})", print_output=False)
+        code, _, err = ssh.exec_cmd(
+            f"cat > {path} << '{marker}'\n{content}{marker}\n", print_output=False)
+        if code != 0:
+            ssh.close()
+            print(Fore.YELLOW + f"⚠️  {host} 连接池配置写入失败: {err[:200]}")
+            return False
+    unit_name = "pgbouncer" if ptype == "pgbouncer" else "pgcat"
+    for cmd in ("systemctl daemon-reload",
+                f"systemctl enable --now {unit_name}.service",
+                f"systemctl restart {unit_name}.service"):
+        ssh.exec_cmd(cmd, print_output=False)
+    ssh.close()
+    print(Fore.GREEN + f"✅ {host} 连接池（{ptype}）已启用（{unit_name}.service:{port}）")
     return True
 
 
