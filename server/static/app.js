@@ -1269,7 +1269,7 @@ app.component("progress-view", {
     let right = 6;   // 距输入框右缘内缩量
     if (el.closest(".pwd-wrap")) right += 26;          // 避开密码明文/密文小眼睛
     if (el.type === "number") right += 18;             // 避开数字步进按钮
-    btn.style.display = "";
+    btn.style.display = "block";
     btn.style.top = (r.top + Math.max(2, (r.height - 18) / 2)) + "px";
     btn.style.left = (r.right - right - 18) + "px";
   };

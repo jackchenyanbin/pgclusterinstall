@@ -271,7 +271,7 @@ def make_nav_middleware():
                     body += chunk
                 text = body.decode("utf-8", "replace")
                 if 'id="pgdeploy-nav"' not in text:
-                    snippet = NAV_SCRIPT + (RECORD_DEEPLINK_SCRIPT
+                    snippet = NAV_SCRIPT + INPUT_CLEAR_SCRIPT + (RECORD_DEEPLINK_SCRIPT
                                             if path == "/records" else "")
                     if "</body>" in text:
                         text = text.replace("</body>", snippet + "</body>", 1)
@@ -301,11 +301,13 @@ LOGIN_NEXT_SCRIPT = (
     '})();</script>'
 )
 
-# 登录页不加载部署 SPA 的 app.js，其用户名/密码输入框的通用清除按钮在此单独注入
+# 不加载部署 SPA app.js 的页面（登录页、aidbm 上游各页）统一在此注入通用清除按钮脚本
 # （与 app.js initInputClear 同交互：浮动「×」、聚焦非空显示、清空后派发 input 事件）。
-LOGIN_CLEAR_SCRIPT = (
-    '<script id="pgdeploy-login-clear">(function(){'
-    'var S="input:not([type=checkbox]):not([type=radio]):not([readonly]):not([disabled])";'
+INPUT_CLEAR_SCRIPT = (
+    '<script id="pgdeploy-input-clear">(function(){'
+    'var S="input:not([type=checkbox]):not([type=radio]):not([type=file])"'
+    '+":not([type=range]):not([type=color]):not([type=submit]):not([type=button])"'
+    '+":not([readonly]):not([disabled]),textarea:not([readonly]):not([disabled])";'
     'var b=document.createElement("button");b.type="button";b.tabIndex=-1;b.title="\u6e05\u7a7a";'
     'b.className="input-clear";b.textContent="\u00d7";'
     'b.style.cssText="position:fixed;z-index:3000;display:none;width:18px;height:18px;padding:0;'
@@ -317,7 +319,7 @@ LOGIN_CLEAR_SCRIPT = (
     'function target(){var el=document.activeElement;return match(el)?el:null;}'
     'function place(){var el=target();if(!el||!el.isConnected||!el.value){hide();return;}'
     'var r=el.getBoundingClientRect();if(!r.width||!r.height){hide();return;}'
-    'b.style.display="";b.style.top=(r.top+Math.max(2,(r.height-18)/2))+"px";'
+    'b.style.display="block";b.style.top=(r.top+Math.max(2,(r.height-18)/2))+"px";'
     'b.style.left=(r.right-24)+"px";}'
     'document.addEventListener("focusin",function(e){if(match(e.target))place();else hide();});'
     'document.addEventListener("focusout",function(){setTimeout(function(){if(!target())hide();},0);});'
@@ -337,7 +339,7 @@ def make_login_next_middleware():
     from starlette.middleware.base import BaseHTTPMiddleware
     from starlette.responses import Response
 
-    inject = LOGIN_NEXT_SCRIPT + LOGIN_CLEAR_SCRIPT
+    inject = LOGIN_NEXT_SCRIPT + INPUT_CLEAR_SCRIPT
 
     class LoginNextMiddleware(BaseHTTPMiddleware):
         async def dispatch(self, request, call_next):
